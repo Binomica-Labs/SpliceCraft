@@ -1352,6 +1352,63 @@ def _refresh_web_demo(version: str) -> None:
 _PRIVATE_NAMES_FILE = REPO_ROOT / ".private-names"
 
 
+# Strings the CURATED `.private-names` gate must not fire on, even when one
+# of its patterns matches INSIDE them.
+#
+# Tracked on purpose, unlike `.private-names` itself. That file is gitignored
+# (spelling the names in a tracked, publicly-pushed script would itself leak
+# them), which means a false positive fixed by editing the pattern is fixed on
+# ONE machine: this repo lives on two laptops kept in lockstep through the
+# private `sync` remote, and the pattern file is copied out-of-band, so the
+# other machine keeps blocking on a collision this one has already resolved.
+# An allowlist of the PUBLIC string involved travels with the code instead.
+#
+# Safe to track by construction: anything confidential enough to need the gate
+# is too confidential to write here, so an entry that would actually weaken
+# the gate is self-defeating and visible in the diff. Suppression is also
+# SPAN-scoped, not pattern-scoped — the pattern still fires on its own
+# elsewhere in the same line.
+#
+# Same doctrine as `_LIBRARY_LEAK_STOPWORDS` for the uncurated gate: a
+# documented, user-approved exception for a specific false positive is the
+# sanctioned fix. Weakening or skipping the gate is not.
+_PRIVATE_NAME_ALLOWED_SPANS = {
+    # 2026-11-27, user-approved (issue #31 release): the public GitHub handle
+    # of a bug reporter thanked in the v1.3.20 notes. A curated pattern is a
+    # `\b`-delimited single word, and the hyphen in the handle satisfies its
+    # trailing `\b`, so the pattern matched the handle's first component. The
+    # user confirmed the collision is with an unrelated confidential name, and
+    # the handle is already public — it is the author of public issues on the
+    # public repo, and is now published in the v1.3.20 release notes.
+    "cory-mozza",
+}
+
+
+def _private_name_hits_in_line(
+    line: str, patterns: "list[re.Pattern[str]]",
+) -> bool:
+    """Does any curated pattern match *line* outside an allowlisted span?
+
+    A match is ignored only when it lies wholly inside an occurrence of an
+    `_PRIVATE_NAME_ALLOWED_SPANS` entry. A pattern that also matches
+    somewhere else on the line still trips the gate, so the allowlist
+    suppresses one known collision rather than disarming the pattern.
+    """
+    low = line.lower()
+    allowed: list[tuple[int, int]] = []
+    for span in _PRIVATE_NAME_ALLOWED_SPANS:
+        start = low.find(span.lower())
+        while start != -1:
+            allowed.append((start, start + len(span)))
+            start = low.find(span.lower(), start + 1)
+    for pat in patterns:
+        for m in pat.finditer(line):
+            ms, me = m.span()
+            if not any(a <= ms and me <= b for a, b in allowed):
+                return True
+    return False
+
+
 def _check_private_tokens() -> None:
     """Abort the release if any CONFIDENTIAL client name appears in a tracked
     text file. `origin` is the PUBLIC release repo, so a leaked client
@@ -1416,7 +1473,7 @@ def _check_private_tokens() -> None:
         except (UnicodeDecodeError, OSError):
             continue
         for lineno, line in enumerate(text.splitlines(), 1):
-            if any(pat.search(line) for pat in patterns):
+            if _private_name_hits_in_line(line, patterns):
                 hits.append(f"    {rel}:{lineno}: {line.strip()[:90]}")
     if hits:
         shown = "\n".join(hits[:40])

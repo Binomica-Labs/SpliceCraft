@@ -149,3 +149,78 @@ class TestRequiredToolPreflight:
             "_bump_version_in_file() in main() — otherwise a missing tool "
             "again leaves the tree stamped for an unreleased version."
         )
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Known-public collisions are allowlisted in TRACKED code, not by editing
+# the gitignored pattern file
+# ══════════════════════════════════════════════════════════════════════════
+
+class TestPrivateNameAllowedSpans:
+    """A curated pattern is a `\\b`-delimited word, and `\\b` is satisfied by
+    a hyphen — so `\\bdemo\\b` matches the first component of the public
+    handle `demo-public`. Narrowing the pattern fixes that on ONE machine:
+    `.private-names` is gitignored and copied between the two laptops
+    out-of-band, so the other one keeps blocking (2026-11-27, cutting
+    v1.3.20). The allowlist of the PUBLIC string travels with the code.
+
+    Suppression is SPAN-scoped, never pattern-scoped: the pattern still
+    fires on its own, including elsewhere in the same line. That is what
+    separates this from weakening the gate — the same distinction
+    `_LIBRARY_LEAK_STOPWORDS` draws for the uncurated gate.
+    """
+
+    @pytest.fixture
+    def pats(self, release_mod):
+        import re
+        return [re.compile(r"\bdemo\b", re.IGNORECASE)]
+
+    @pytest.fixture(autouse=True)
+    def _allow(self, release_mod, monkeypatch):
+        monkeypatch.setattr(release_mod, "_PRIVATE_NAME_ALLOWED_SPANS",
+                            {"demo-public"})
+
+    def test_match_inside_an_allowed_span_is_suppressed(self, release_mod,
+                                                         pats):
+        assert not release_mod._private_name_hits_in_line(
+            "- thanks to @demo-public for the report", pats)
+
+    def test_allowlist_is_case_insensitive(self, release_mod, pats):
+        assert not release_mod._private_name_hits_in_line(
+            "Demo-Public filed it", pats)
+
+    def test_the_pattern_still_fires_on_its_own(self, release_mod, pats):
+        assert release_mod._private_name_hits_in_line(
+            "plasmid for the demo lab", pats)
+
+    def test_both_on_one_line_still_fires(self, release_mod, pats):
+        """The dangerous regression: an allowlisted span must not buy the
+        rest of the line an exemption."""
+        assert release_mod._private_name_hits_in_line(
+            "@demo-public and the demo lab", pats)
+
+    def test_repeated_span_occurrences_all_suppressed(self, release_mod,
+                                                       pats):
+        assert not release_mod._private_name_hits_in_line(
+            "demo-public, demo-public, demo-public", pats)
+
+    def test_end_to_end_through_the_gate(self, release_mod, repo, capsys,
+                                          monkeypatch):
+        """Through `_check_private_tokens` itself, not just the helper."""
+        monkeypatch.setattr(release_mod, "_PRIVATE_NAME_ALLOWED_SPANS",
+                            {"democlientname-public"})
+        (repo / "notes.md").write_text(
+            "thanks to @democlientname-public for the bug report\n")
+        release_mod._check_private_tokens()             # no SystemExit
+        assert "Clean" in capsys.readouterr().out
+
+    def test_real_allowlist_entries_are_too_long_to_blanket_suppress(
+            self, release_mod, monkeypatch):
+        """Structural guard on the REAL set. A short entry (`a`, `-`) would
+        suppress matches across unrelated text; every entry must be a
+        specific, identifiable public string."""
+        monkeypatch.undo()
+        for span in release_mod._PRIVATE_NAME_ALLOWED_SPANS:
+            assert span == span.lower(), f"{span!r} must be lowercase"
+            assert len(span) >= 6, f"{span!r} is too short to be specific"
+            assert span.strip() == span, f"{span!r} has stray whitespace"

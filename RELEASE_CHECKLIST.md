@@ -121,9 +121,24 @@ plugin/.claude-plugin/plugin.json` returns the tree to pre-release state.
 **On a fresh clone, copy `.private-names` across first.** It is
 gitignored (spelling the names in a tracked file would itself leak them),
 so a second machine starts without it and the confidential-name gate
-WARNS and continues instead of protecting you. It is also where a
-false-positive collision gets narrowed, so the two machines drift apart
-silently.
+WARNS and continues instead of protecting you — a warning that is easy to
+miss in a long release log, on a script whose next step pushes to a
+PUBLIC repo. Worth deciding whether that should stay non-fatal.
+
+**A false positive on a PUBLIC string goes in
+`_PRIVATE_NAME_ALLOWED_SPANS`** (in `release.py`, tracked), not into a
+narrowed `.private-names` pattern. A curated pattern is a `\b`-delimited
+word and `\b` is satisfied by a hyphen, so it matches the first component
+of a hyphenated public name — this is how thanking a bug reporter by
+GitHub handle blocked v1.3.20. Narrowing the gitignored pattern fixes it
+on one laptop only; an allowlist entry travels with the code. It is safe
+to track by construction: anything confidential enough to need the gate
+is too confidential to write in a public file, so a harmful entry is
+self-defeating and shows up in the diff. Suppression is span-scoped — the
+pattern still fires on its own, including elsewhere on the same line.
+Same doctrine as `_LIBRARY_LEAK_STOPWORDS` for the uncurated gate:
+**a documented, user-approved exception for a specific false positive is
+the sanctioned fix; weakening or skipping the gate is not.**
 
 `./release.py X.Y.Z` then runs the whole gate itself and aborts on any
 failure **before** it tags or pushes: a tool preflight, a
