@@ -151,6 +151,18 @@ Trusted Publishing / OIDC (not a manual `twine upload`), cuts a GitHub
 Release with the wheel + sdist, and refreshes the live web demo. The
 manual matrix below is the *human* smoke pass, not the whole flow.
 
+**Ignore the script's bioconda suggestion for now.** Every release prints
+`(Bioconda PR step skipped — run ./release.py --bioconda-only …)`
+unconditionally, which reads like an outstanding chore. It is not: the
+five submissions of 2026-05-27 were closed by the maintainer
+("switching to manual bioconda submissions; will re-open when ready to
+ship"), `splicecraft` is not in `bioconda-recipes` upstream, and
+`conda-recipe/meta.yaml` is still pinned at **0.9.34**. Running
+`--bioconda-only` today would open a PR against a community repo for a
+six-month-old version. Before it can be re-submitted the recipe needs a
+real dependency review, not a version bump — `edlib` was dropped in
+2026-09-30 ([INV-212]), and the required set has moved since 0.9.34.
+
 ## Documentation freeze
 
 - [ ] `CHANGELOG.md` section for the release reads as a coherent
