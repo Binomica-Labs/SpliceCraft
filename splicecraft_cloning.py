@@ -49,7 +49,9 @@ from splicecraft_biology import (
 from splicecraft_codon import _codon_fix_mutation_positions, _codon_fix_sites  # L2
 from splicecraft_primer import (   # L2 (downward; primer never imports cloning)
     _PRIMER_MAX_OLIGO_LEN, _SCRUB_DEFAULT_ENZYMES, _SCRUB_PRIMER_FOOTPRINT,
-    _binding_max_len, _circ_extract, _mut_gc_pct, _mut_translate, _pick_binding_region,
+    _TM_PROFILE_DEFAULT,
+    _binding_max_len, _circ_extract, _design_cloning_primers_raw,
+    _mut_gc_pct, _mut_translate, _pick_binding_region,
     _primer_tm, _scrub_cluster_edits, _scrub_cluster_span, _scrub_design,
     _scrub_resolve_sites,
 )
@@ -1129,6 +1131,151 @@ def _gibson_record_from_result(result: dict, *, name: str) -> "SeqRecord | None"
             continue
         rec.features.append(SeqFeature(loc, type=ftype, qualifiers=quals))
     return rec
+
+
+# ═══ In-Fusion (homology-directed) cloning — issue #18 ══════════════════════
+# Takara's In-Fusion HD joins a linearized vector to a PCR insert that carries
+# 15 bp of 5' homology to each vector end. Mechanistically the PRODUCT is
+# exactly a Gibson product: an overlap-directed join. So this does NOT get a
+# second assembly engine — `_simulate_infusion` delegates to
+# `_simulate_gibson_assembly`, whose `_GIBSON_MIN_OVERLAP_BP` default is
+# already 15, and whose overlap detection, body-length validation, feature
+# shifting and origin-wrap re-merge are all debugged ([INV-85]/[INV-86]).
+#
+# What In-Fusion genuinely adds is the PRIMER DESIGN: the homology arms are
+# taken from the user's own linearized vector, so no sequence is invented
+# here — 15 is a LENGTH, not a site. And the design needs no new primer maths
+# either: `_design_cloning_primers_raw` already builds
+# `[tail][binding]` / `[rc(tail)][binding]` oligos with Tm-picked binding
+# regions capped so tail+binding stays inside `_PRIMER_MAX_OLIGO_LEN`, so the
+# arms go in where a restriction site normally would, with no padding.
+# [INV-127]: the design IS the product, so `_design_infusion_primers` reports
+# the amplicon it predicts and the tests feed that amplicon back through the
+# assembly to prove the circle closes.
+
+# Takara In-Fusion HD specifies 15 bp of homology per end. Same number as
+# `_GIBSON_MIN_OVERLAP_BP` and deliberately a SEPARATE constant: they are the
+# same length for different reasons (a kit's protocol vs an exonuclease
+# chew-back floor), and tying them together would propagate a change in one
+# to the other.
+_INFUSION_HOMOLOGY_BP = 15
+
+# Below this a homology arm stops being specific enough to direct the join.
+# Not a measured threshold — a refusal floor, so it is named rather than
+# silently accepted.
+_INFUSION_MIN_HOMOLOGY_BP = 10
+
+
+def _design_infusion_primers(
+    vector_seq: str,
+    insert_template: str,
+    start: int,
+    end: int,
+    *,
+    homology_bp: int = _INFUSION_HOMOLOGY_BP,
+    target_tm: float = 60.0,
+    tm_profile: str = _TM_PROFILE_DEFAULT,
+) -> dict:
+    """Design In-Fusion primers for `insert_template[start:end]` into
+    `vector_seq` (a LINEARIZED vector, already cut / PCR'd open).
+
+    The product is ``vector + insert`` re-circularised, so the amplicon must
+    carry the vector's two ends as homology arms:
+
+        amplicon = vector[-h:] + insert + vector[:h]
+
+        Forward: [vector 3' arm      ] [binding → on the insert]
+        Reverse: [rc(vector 5' arm)  ] [← binding rc]
+
+    `vector[-h:]` is the vector's 3' end, so it matches where the insert's 5'
+    side will be joined; `vector[:h]` is the vector's 5' start, matched by the
+    amplicon's 3' side. Getting these two the wrong way round still assembles
+    — into the insert REVERSED — which is why the returned dict names each arm
+    and the tests assert the product's insert orientation rather than just its
+    length.
+
+    Returns the `_design_cloning_primers_raw` dict plus `amplicon`,
+    `homology_bp`, `vector_arm_5`/`vector_arm_3`, `product_len` and
+    `insert_seq`; or ``{"error": ...}``.
+    """
+    vec = (vector_seq or "").upper()
+    tpl = (insert_template or "").upper()
+    try:
+        h = int(homology_bp)
+    except (TypeError, ValueError):
+        return {"error": "homology_bp must be an integer"}
+    if h < _INFUSION_MIN_HOMOLOGY_BP:
+        return {"error": (f"homology of {h} bp is too short to direct the "
+                          f"join (minimum {_INFUSION_MIN_HOMOLOGY_BP} bp; "
+                          f"In-Fusion HD specifies "
+                          f"{_INFUSION_HOMOLOGY_BP})")}
+    if not vec:
+        return {"error": "the linearized vector has no sequence"}
+    if len(vec) < 2 * h:
+        # Both arms would be drawn from overlapping stretches of the same
+        # short vector, so the amplicon's two ends would share bases and the
+        # junction detection could not tell them apart.
+        return {"error": (f"the linearized vector is {len(vec)} bp — too "
+                          f"short to take two non-overlapping {h} bp "
+                          f"homology arms")}
+    if not tpl:
+        return {"error": "the insert template has no sequence"}
+    arm_5 = vec[-h:]
+    arm_3 = vec[:h]
+    # `_design_cloning_primers_raw` reverse-complements its `site_3` when it
+    # builds the reverse oligo, so pass the arm in VECTOR orientation and let
+    # it do the RC — the same contract a restriction site goes in under.
+    d = _design_cloning_primers_raw(
+        tpl, int(start), int(end), arm_5, arm_3,
+        name_5="vector 3' arm", name_3="vector 5' arm",
+        target_tm=target_tm, padding="", tm_profile=tm_profile,
+    )
+    if "error" in d:
+        return d
+    insert = d.get("insert_seq", "") or ""
+    d = dict(d)
+    d["homology_bp"] = h
+    d["vector_arm_5"] = arm_5
+    d["vector_arm_3"] = arm_3
+    d["amplicon"] = arm_5 + insert + arm_3
+    d["product_len"] = len(vec) + len(insert)
+    d["method"] = "in-fusion"
+    return d
+
+
+def _simulate_infusion(
+    vector_seq: str,
+    amplicon_seq: str,
+    *,
+    homology_bp: int = _INFUSION_HOMOLOGY_BP,
+    vector_features: "list[dict] | None" = None,
+    insert_features: "list[dict] | None" = None,
+    vector_name: str = "vector",
+    insert_name: str = "insert",
+) -> dict:
+    """Simulate the In-Fusion join of a linearized vector + a tailed amplicon.
+
+    A thin, declared delegation to `_simulate_gibson_assembly`: the product of
+    a homology-directed join does not depend on which enzyme mix made it, so
+    a second engine here would be a second set of bugs. The result carries
+    ``method: "in-fusion"`` and ``engine: "gibson"`` so a reader can see which
+    code actually ran rather than inferring it.
+    """
+    out = _simulate_gibson_assembly(
+        [
+            {"name": vector_name, "sequence": (vector_seq or "").upper(),
+             "features": list(vector_features or [])},
+            {"name": insert_name, "sequence": (amplicon_seq or "").upper(),
+             "features": list(insert_features or [])},
+        ],
+        min_overlap=int(homology_bp),
+        circular=True,
+    )
+    out = dict(out)
+    out["method"] = "in-fusion"
+    out["engine"] = "gibson"
+    out["homology_bp"] = int(homology_bp)
+    return out
 
 
 # ═══ Traditional (restriction) cloning simulation — moved from the hub ═══════

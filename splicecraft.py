@@ -10903,6 +10903,11 @@ from splicecraft_cloning import (  # noqa: E402
     _gibson_merge_wrap_halves as _gibson_merge_wrap_halves,
     _simulate_gibson_assembly as _simulate_gibson_assembly,
     _gibson_record_from_result as _gibson_record_from_result,
+    # In-Fusion (homology-directed) cloning — issue #18
+    _INFUSION_HOMOLOGY_BP as _INFUSION_HOMOLOGY_BP,
+    _INFUSION_MIN_HOMOLOGY_BP as _INFUSION_MIN_HOMOLOGY_BP,
+    _design_infusion_primers as _design_infusion_primers,
+    _simulate_infusion as _simulate_infusion,
     # Traditional (restriction) cloning simulation [INV-127]
     _label_disrupted_split_features as _label_disrupted_split_features,
     _rejoin_origin_split_features as _rejoin_origin_split_features,
@@ -108517,6 +108522,119 @@ def _h_plasmid_overview(app, payload):
     if not isinstance(cut_res, dict):
         out["unique_cutters_error"] = "restriction scan failed"
     return _agent_stamp_basis(out, basis)
+
+
+@_agent_endpoint("design-infusion-primers")
+def _h_design_infusion_primers(app, payload):
+    """Design In-Fusion / homology-directed cloning primers (issue #18).
+    Body: ``{vector, insert, start, end, homology_bp?: int = 15,
+    target_tm?: float = 60.0}``.
+
+    `vector` is the **already-linearized** vector (cut or PCR'd open) —
+    this endpoint does not choose where to open it, because the cut site is
+    a design decision with consequences this call cannot see. `insert` is
+    the template; `[start, end)` is the region to amplify out of it.
+
+    The insert primers come back carrying the vector's own two ends as 5'
+    homology arms, so nothing here invents sequence: 15 is a LENGTH (the
+    In-Fusion HD spec), and the arms are the user's own DNA. The response
+    names each arm, so a reversed pair — which still assembles, with the
+    insert BACKWARDS — is visible rather than silent.
+
+    Also returns the `amplicon` these primers predict and `product_len`.
+    Feed the amplicon to `simulate-infusion` to see the circle close;
+    `[INV-127]` — the design IS the product, so check it rather than
+    trusting it. Read-only."""
+    vec = payload.get("vector")
+    tpl = payload.get("insert")
+    if not isinstance(vec, str) or not vec.strip():
+        return ({"error": "missing or non-string 'vector' (the LINEARIZED "
+                          "vector sequence)"}, 400)
+    if not isinstance(tpl, str) or not tpl.strip():
+        return ({"error": "missing or non-string 'insert' (the template to "
+                          "amplify the insert from)"}, 400)
+    # `_sanitize_bases` returns (cleaned, error_or_None).
+    vec_s, vec_err = _sanitize_bases(vec)
+    if vec_err is not None:
+        return ({"error": f"vector: {vec_err}"}, 400)
+    tpl_s, tpl_err = _sanitize_bases(tpl)
+    if tpl_err is not None:
+        return ({"error": f"insert: {tpl_err}"}, 400)
+    try:
+        start = _coerce_int(payload.get("start", 0), name="start")
+        end = _coerce_int(payload.get("end", len(tpl_s)), name="end")
+    except (ValueError, TypeError, OverflowError):
+        return ({"error": "invalid 'start'/'end'"}, 400)
+    if isinstance(start, str):
+        return ({"error": start}, 400)
+    if isinstance(end, str):
+        return ({"error": end}, 400)
+    kw = {}
+    if "homology_bp" in payload:
+        try:
+            h = _coerce_int(payload["homology_bp"], name="homology_bp")
+        except (ValueError, TypeError, OverflowError):
+            return ({"error": "invalid 'homology_bp'"}, 400)
+        if isinstance(h, str):
+            return ({"error": h}, 400)
+        kw["homology_bp"] = h
+    if "target_tm" in payload:
+        try:
+            kw["target_tm"] = float(payload["target_tm"])
+        except (TypeError, ValueError):
+            return ({"error": "invalid 'target_tm'"}, 400)
+        if not (30.0 <= kw["target_tm"] <= 85.0):
+            return ({"error": "'target_tm' must be between 30 and 85 °C"},
+                    400)
+    out = _design_infusion_primers(vec_s, tpl_s, start, end, **kw)
+    if "error" in out:
+        return ({"ok": False, "error": out["error"]}, 422)
+    out = dict(out)
+    out["ok"] = True
+    return out
+
+
+@_agent_endpoint("simulate-infusion")
+def _h_simulate_infusion(app, payload):
+    """Simulate an In-Fusion join of a linearized vector + tailed amplicon
+    (issue #18). Body: ``{vector, amplicon, homology_bp?: int = 15}``.
+
+    Declared delegation: the product of a homology-directed join does not
+    depend on which enzyme mix made it, so this runs the Gibson engine
+    (`[INV-85]`/`[INV-86]`) rather than a second copy of overlap detection.
+    The response says so — `method: "in-fusion"`, `engine: "gibson"` — so a
+    reader can see which code ran instead of inferring it.
+
+    Returns the Gibson result shape: `success`, `product_seq`, `circular`,
+    `features`, `overlaps` (one entry per junction, so a partial failure
+    still shows the whole chain), `errors`, `warnings`. A junction below
+    `homology_bp` fails the assembly rather than quietly producing a
+    shorter product. Read-only."""
+    vec = payload.get("vector")
+    amp = payload.get("amplicon")
+    if not isinstance(vec, str) or not vec.strip():
+        return ({"error": "missing or non-string 'vector'"}, 400)
+    if not isinstance(amp, str) or not amp.strip():
+        return ({"error": "missing or non-string 'amplicon'"}, 400)
+    vec_s, vec_err = _sanitize_bases(vec)
+    if vec_err is not None:
+        return ({"error": f"vector: {vec_err}"}, 400)
+    amp_s, amp_err = _sanitize_bases(amp)
+    if amp_err is not None:
+        return ({"error": f"amplicon: {amp_err}"}, 400)
+    kw = {}
+    if "homology_bp" in payload:
+        try:
+            h = _coerce_int(payload["homology_bp"], name="homology_bp")
+        except (ValueError, TypeError, OverflowError):
+            return ({"error": "invalid 'homology_bp'"}, 400)
+        if isinstance(h, str):
+            return ({"error": h}, 400)
+        kw["homology_bp"] = h
+    out = _simulate_infusion(vec_s, amp_s, **kw)
+    out = dict(out)
+    out["ok"] = bool(out.get("success"))
+    return out
 
 
 @_agent_endpoint("export-region")

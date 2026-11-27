@@ -28,7 +28,7 @@ ALL data-only endpoints live here; only the app-coupled handlers stay hub.
 prerequisites. Top layer among the siblings (imports the whole domain stack ≤L3);
 nothing imports it but the hub.
 
-**The split, as of 1.3.20: 215 here, 89 hub-side, 304 registered in total.**
+**The split, as of 1.3.20: 215 here, 91 hub-side, 306 registered in total.**
 Those three numbers were stale for several releases (the docstring said 109 / 26
 and CLAUDE.md said 202 / 82) and this is the first thing an agent reads about
 this file, so they are now pinned by

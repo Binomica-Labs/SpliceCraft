@@ -400,6 +400,26 @@ What you can do without leaving the terminal.
   apparently empty folder (issue #31). Symlinks are deliberately not
   imported — a symlinked `.gb` could point anywhere, including at a
   device file — and are now reported rather than silently dropped.
+- **In-Fusion / homology-directed cloning** — design the insert primers for
+  a Takara In-Fusion HD reaction (issue #18). Give it the **already
+  linearized** vector and the insert template, and the primers come back
+  carrying the vector's own two ends as 15 bp 5' homology arms, with the
+  binding regions Tm-picked and the total oligo length capped. Nothing here
+  invents sequence: 15 bp is the kit's spec (a length), and the arms are cut
+  out of your own vector.
+
+  The response names each arm (`vector_arm_5` / `vector_arm_3`), because a
+  reversed pair still assembles perfectly — with the insert **backwards** —
+  and no primer-level check catches that. It also returns the `amplicon` it
+  predicts, so you can feed that straight back through the assembly and
+  watch the circle close rather than taking the design on trust.
+
+  The product of a homology-directed join does not depend on which enzyme
+  mix made it, so the simulation **delegates to the Gibson engine** instead
+  of running a second copy of overlap detection, and says so in its result
+  (`method: "in-fusion"`, `engine: "gibson"`). A junction below the homology
+  length fails the assembly rather than quietly producing a shorter product.
+  Agent: `design-infusion-primers`, `simulate-infusion` (both read-only).
 - **Find an annotation** — `Ctrl+/` searches the loaded plasmid's
   features by name or type and jumps the sequence cursor to the hit,
   selecting it on the map and nudging the circular view's origin so an

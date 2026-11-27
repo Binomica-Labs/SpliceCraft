@@ -329,6 +329,16 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   read-only: it returns the text and writes no file. `end < start` means
   across the origin and is refused on a linear molecule. **Never infer the
   reading frame from a bare `protein` string — read `basis`.**
+- **Homology-directed cloning (In-Fusion)** — `design-infusion-primers`
+  (`{vector, insert, start, end, homology_bp?, target_tm?}`) returns insert
+  primers tailed with the LINEARIZED vector's own two ends, plus the
+  `amplicon` it predicts and `product_len`. It does not choose where to open
+  the vector — that is a design decision the call cannot see. The arms are
+  named, because swapping them still assembles, with the insert BACKWARDS.
+  `simulate-infusion` (`{vector, amplicon, homology_bp?}`) closes the
+  circle; it delegates to the Gibson engine and declares it
+  (`engine: "gibson"`), and a junction below `homology_bp` FAILS the
+  assembly rather than producing a shorter product. Both read-only.
 - **Library + collections** — list, search across collections,
   load an entry by name or id (`load-entry` resolves cross-collection:
   active collection first, then the others; pass `collection` to
