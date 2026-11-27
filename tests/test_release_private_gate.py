@@ -71,3 +71,81 @@ def test_ignored_files_are_not_read(release_mod, repo, capsys):
     (repo / "scratch" / "notes.txt").write_text("democlientname\n")
     release_mod._check_private_tokens()                 # no SystemExit
     assert "Clean" in capsys.readouterr().out
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# The tool preflight must run BEFORE the version bump
+# ══════════════════════════════════════════════════════════════════════════
+
+class TestRequiredToolPreflight:
+    """`release.py` invokes `ruff` / `pyright` / `git` / `gh` by BARE NAME
+    and runs pytest/build/twine as `sys.executable -m <mod>`. Before
+    2026-11-27 the first of those was reached only AFTER
+    `_bump_version_in_file` had rewritten the version in five tracked
+    files, so running `./release.py` outside an activated venv died with
+    a bare `FileNotFoundError: 'ruff'` and left the tree stamped for a
+    version that never shipped.
+
+    A missing tool is an ENVIRONMENT problem and is now detected up
+    front. A ruff/pyright/pytest *finding* is a real problem and still
+    stops the release after the bump — that ordering is deliberate and
+    these tests don't touch it.
+    """
+
+    def test_missing_executable_aborts(self, release_mod, monkeypatch,
+                                        capsys):
+        monkeypatch.setattr(release_mod.shutil, "which",
+                            lambda exe: None if exe == "ruff" else "/usr/bin/" + exe)
+        with pytest.raises(SystemExit):
+            release_mod._check_required_tools()
+        err = capsys.readouterr().err
+        assert "`ruff` is not on PATH" in err
+        # The message has to point at the actual cause, or the next person
+        # re-derives it from a traceback.
+        assert "venv" in err
+        assert "Nothing has been changed yet" in err
+
+    def test_missing_module_aborts(self, release_mod, monkeypatch, capsys):
+        monkeypatch.setattr(release_mod.shutil, "which",
+                            lambda exe: "/usr/bin/" + exe)
+        import importlib.util as ilu
+        real = ilu.find_spec
+
+        def fake(name, *a, **k):
+            if name == "twine":
+                return None
+            return real(name, *a, **k)
+        monkeypatch.setattr(ilu, "find_spec", fake)
+        with pytest.raises(SystemExit):
+            release_mod._check_required_tools()
+        assert "`twine` is not importable" in capsys.readouterr().err
+
+    def test_all_present_passes(self, release_mod, monkeypatch, capsys):
+        monkeypatch.setattr(release_mod.shutil, "which",
+                            lambda exe: "/usr/bin/" + exe)
+        release_mod._check_required_tools()             # no SystemExit
+        assert "required tool(s) present" in capsys.readouterr().out
+
+    def test_skip_pyright_does_not_require_pyright(self, release_mod,
+                                                    monkeypatch, capsys):
+        """A deliberate `SPLICECRAFT_SKIP_PYRIGHT=1` release must not be
+        blocked on the one tool it has been told not to run."""
+        monkeypatch.setenv("SPLICECRAFT_SKIP_PYRIGHT", "1")
+        monkeypatch.setattr(
+            release_mod.shutil, "which",
+            lambda exe: None if exe == "pyright" else "/usr/bin/" + exe)
+        release_mod._check_required_tools()             # no SystemExit
+        assert "required tool(s) present" in capsys.readouterr().out
+
+    def test_preflight_runs_before_the_bump_in_main(self):
+        """Source-order guard: the whole point is the ordering, and a
+        future edit could reintroduce the bug by moving the call."""
+        src = (_ROOT / "release.py").read_text(encoding="utf-8")
+        body = src[src.index("def main("):]
+        preflight = body.index("_check_required_tools()")
+        bump = body.index("_bump_version_in_file(")
+        assert preflight < bump, (
+            "_check_required_tools() must be called before the first "
+            "_bump_version_in_file() in main() — otherwise a missing tool "
+            "again leaves the tree stamped for an unreleased version."
+        )

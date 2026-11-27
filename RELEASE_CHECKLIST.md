@@ -101,10 +101,35 @@ python3 -m pytest -n auto -q                       # one final pass on a clean c
 pip install --user dist/splicecraft-X.Y.Z-*.whl    # install + run the published wheel
 ```
 
+**Run it from the activated venv.** `release.py` invokes `ruff`,
+`pyright`, `git` and `gh` by bare name and runs pytest / build / twine as
+`sys.executable -m <mod>`, so `./release.py` picks up whatever `python3`
+and `PATH` it inherits — not `.venv/`:
+
+```bash
+source .venv/bin/activate && ./release.py X.Y.Z
+# or: PATH="$PWD/.venv/bin:$PATH" ./release.py X.Y.Z
+```
+
+A missing tool is now caught by `_check_required_tools()` before anything
+is written (added 2026-11-27, after a run died on `FileNotFoundError:
+'ruff'` *after* stamping the version into five tracked files). If it ever
+aborts mid-flight anyway, nothing has been published — `git checkout --
+pyproject.toml splicecraft.py CITATION.cff .zenodo.json
+plugin/.claude-plugin/plugin.json` returns the tree to pre-release state.
+
+**On a fresh clone, copy `.private-names` across first.** It is
+gitignored (spelling the names in a tracked file would itself leak them),
+so a second machine starts without it and the confidential-name gate
+WARNS and continues instead of protecting you. It is also where a
+false-positive collision gets narrowed, so the two machines drift apart
+silently.
+
 `./release.py X.Y.Z` then runs the whole gate itself and aborts on any
-failure **before** it tags or pushes: a confidential-name scan
-(`.private-names`), the version bump, **ruff**, **pyright** (CI-matched),
-a dependency wheel-coverage gate (`scripts/check_dep_wheels.py`), and the
+failure **before** it tags or pushes: a tool preflight, a
+confidential-name scan (`.private-names`), the version bump, **ruff**,
+**pyright** (CI-matched), a dependency wheel-coverage gate
+(`scripts/check_dep_wheels.py`), and the
 full `pytest -n auto`. After the tag it auto-promotes the `CHANGELOG`
 section (refusing an empty stub), publishes to PyPI via GitHub Actions
 Trusted Publishing / OIDC (not a manual `twine upload`), cuts a GitHub

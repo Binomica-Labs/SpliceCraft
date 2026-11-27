@@ -157,6 +157,72 @@ def _run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, check=True, **kwargs)
 
 
+def _check_required_tools() -> None:
+    """Fail BEFORE the version bump if a tool this release needs is absent.
+
+    Why this runs first (2026-11-27): the gate sequence used to reach
+    ``_run(["ruff", "check", "."])`` only *after* ``_bump_version_in_file``
+    had already rewritten the version in five tracked files
+    (``pyproject.toml``, ``splicecraft.py``, ``plugin.json``,
+    ``CITATION.cff``, ``.zenodo.json``). Running `./release.py` outside an
+    activated venv — where `ruff` is installed as `.venv/bin/ruff` and not
+    on PATH — therefore died with a bare ``FileNotFoundError: 'ruff'`` and
+    left the tree half-stamped for a version that was never released. The
+    failure is an ENVIRONMENT problem, so it costs nothing to detect up
+    front; a ruff/pyright/pytest *finding* is a real problem and still
+    (correctly) stops the release after the bump.
+
+    Checked here rather than relied on implicitly because the tools are
+    invoked by bare name: the interpreter running this script and the one
+    holding the dev dependencies are not necessarily the same. `pytest` /
+    `build` / `twine` are run as ``sys.executable -m <mod>``, so those are
+    probed as importable MODULES of this interpreter, which is the thing
+    that actually has to resolve them.
+
+    Honours the same bypasses as the gates themselves, so a deliberate
+    ``SPLICECRAFT_SKIP_PYRIGHT=1`` release isn't blocked on a tool it
+    won't run.
+    """
+    _heading("Checking the tools this release needs")
+    missing: list[str] = []
+
+    exes = ["ruff", "git", "gh"]
+    if os.environ.get("SPLICECRAFT_SKIP_PYRIGHT", "").strip().lower() not in (
+        "1", "true", "yes",
+    ):
+        exes.append("pyright")
+    for exe in exes:
+        if shutil.which(exe) is None:
+            missing.append(f"`{exe}` is not on PATH")
+
+    import importlib.util as _ilu
+    for mod, why in (("pytest", "the test gate"),
+                     ("build", "the wheel/sdist build"),
+                     ("twine", "the package-metadata check")):
+        try:
+            found = _ilu.find_spec(mod) is not None
+        except (ImportError, ValueError):
+            found = False
+        if not found:
+            missing.append(
+                f"`{mod}` is not importable by {sys.executable} ({why})")
+
+    if missing:
+        _die(
+            "the release needs tools this environment doesn't have:\n"
+            + "\n".join(f"    • {m}" for m in missing)
+            + "\n\n  Nothing has been changed yet. Most likely the venv "
+              "isn't active — these live in `.venv/`, and `./release.py` "
+              "uses whatever `python3`/PATH it inherits. Try:\n"
+              "    source .venv/bin/activate && ./release.py <version>\n"
+              "  or:\n"
+              "    PATH=\"$PWD/.venv/bin:$PATH\" ./release.py <version>\n"
+              "  (install the dev deps first with `pip install -e \".[dev]\"` "
+              "if the venv is new.)"
+        )
+    print(f"  All {len(exes) + 3} required tool(s) present.")
+
+
 def _upgrade_pyright() -> None:
     """Pull the newest pyright BEFORE the type-check runs.
 
@@ -1598,6 +1664,10 @@ def main(argv: list[str] | None = None) -> int:
     if not _VERSION_RE.match(new_version):
         _die(f"version must look like X.Y.Z (got {new_version!r}).")
 
+    # Cheapest gate first, and the only one that is purely about the
+    # ENVIRONMENT: a missing tool must not be discovered after the bump
+    # has rewritten five tracked files. See `_check_required_tools`.
+    _check_required_tools()
     _summarize_pending_changes()
     _check_private_tokens()
     _check_library_name_leaks()
