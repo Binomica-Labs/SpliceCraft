@@ -318,7 +318,17 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   collection — to any of those formats or a circular-map image
   (`png` / `svg`) — via `bulk-export-collection`, or export the
   LOADED plasmid's circular map alone (`png` / `svg`) via
-  `export-map-image`.
+  `export-map-image`, or extract an arbitrary REGION as text via
+  `export-region` (issue #29): `{start, end, kind?}` where `kind` is `nt`
+  (bases + a one-record `fasta`), `protein` (the translation **plus a
+  `basis` block saying how the frame was chosen** — `cds_annotation` takes
+  strand / `codon_start` / exons / `transl_table` from a feature whose span
+  the region exactly matches, otherwise `frame_1_forward`, and
+  `basis.trailing_partial_codon` counts bases dropped at the 3' end) or
+  `genbank` (a LINEAR record with annotations clipped and rebased). It is
+  read-only: it returns the text and writes no file. `end < start` means
+  across the origin and is refused on a linear molecule. **Never infer the
+  reading frame from a bare `protein` string — read `basis`.**
 - **Library + collections** — list, search across collections,
   load an entry by name or id (`load-entry` resolves cross-collection:
   active collection first, then the others; pass `collection` to

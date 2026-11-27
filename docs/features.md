@@ -400,6 +400,34 @@ What you can do without leaving the terminal.
   apparently empty folder (issue #31). Symlinks are deliberately not
   imported — a symlinked `.gb` could point anywhere, including at a
   device file — and are now reported rather than silently dropped.
+- **Find an annotation** — `Ctrl+/` searches the loaded plasmid's
+  features by name or type and jumps the sequence cursor to the hit,
+  selecting it on the map and nudging the circular view's origin so an
+  origin-spanning feature lands on screen. The Geneious / commercial-editor
+  "find annotation" reflex, for when scrolling a bacterial genome to one
+  gene is the bottleneck (issue #6). Distinct from `Ctrl+F`, which searches
+  the **bases** (fuzzy, both strands, `n` / `N` to step through hits).
+  Agent: `find-feature`.
+- **Export a selected region** — `Ctrl+Shift+X`, or File ▸ *Export
+  selection*. Click an ORF (or drag a selection) and write out just that
+  piece in one of three shapes (issue #29):
+  - **Nucleotide → FASTA** — the bases, wrap-aware across the origin.
+  - **Nucleotide → GenBank** — the same bases *with the annotations*,
+    clipped to the region and rebased. A feature left with no bases inside
+    the span is dropped rather than written empty, and a spliced feature
+    keeps its exons. The product is always **linear**: a region cut out of
+    a plasmid is a linear piece of DNA.
+  - **Protein → FASTA** — the translation. When the selection is exactly an
+    annotated CDS the strand, `/codon_start`, exon list and `/transl_table`
+    come from that feature, so a minus-strand or intron-containing CDS
+    translates correctly; otherwise it reads **frame 1 of the forward
+    strand and says so**, in the dialog before you pick it and in the
+    agent's `basis` block after. A selection that is not a multiple of
+    three reports the dropped trailing bases rather than hiding them.
+
+  A selection that crosses the origin is refused on a linear molecule
+  rather than reinterpreted. Agent: `export-region` (read-only — it
+  returns the text and writes no file).
 - **`.dna` round-trip.** SpliceCraft reads the popular commercial
   plasmid editor's binary format (sequence + features + notes +
   primers + construction history) and writes it back — including the

@@ -9788,6 +9788,255 @@ def _translate_cds(full_seq: str, start: int, end: int, strand: int,
 _PROTEIN_AA_LETTERS = "ACDEFGHIKLMNPQRSTVWY"
 
 
+# ── Export a SELECTED REGION (issue #29) ──────────────────────────────────────
+# What the user asked for: click an ORF or drag a selection, then export THAT
+# as FASTA or GenBank, nucleotide or translated. The pieces already existed
+# separately — `Ctrl+C` copies the selection (and the AA string when a CDS is
+# highlighted), the agent's `get-sequence` returns a wrap-aware subrange, and
+# `_export_fasta_to_path` / `ExportGenBankModal` write whole records — but
+# nothing wrote a REGION to a file. These three helpers are that missing seam,
+# and they are pure so the translation rules can be tested without a UI.
+
+_SELECTION_EXPORT_KINDS = ("nt-fasta", "nt-genbank", "aa-fasta")
+
+
+def _selection_region_seq(record, start: int, end: int) -> str:
+    """The bases of ``[start, end)`` on `record`, wrap-aware.
+
+    Delegates the wrap to biology's `_slice_circular` rather than slicing
+    twice here: `end < start` means "across the origin" everywhere else in
+    this codebase and must mean it here too (sacred #8's neighbourhood).
+    A wrap on a LINEAR record is refused by the caller, not silently
+    reinterpreted — those bases are not one contiguous span on that DNA.
+    """
+    seq = str(getattr(record, "seq", "") or "").upper()
+    if not seq:
+        return ""
+    n = len(seq)
+    start = max(0, min(int(start), n))
+    end = max(0, min(int(end), n))
+    if end >= start:
+        return seq[start:end]
+    return _slice_circular(seq, start, end)
+
+
+def _selection_cds_feature(record, start: int, end: int):
+    """The CDS feature whose span is exactly ``[start, end)``, else None.
+
+    Exact match only, on purpose. A translation is offered as "this is the
+    protein this annotation codes for", and that claim holds only when the
+    selection IS the annotated CDS — a selection that merely overlaps one
+    starts mid-codon, and `_translate_cds`'s `codon_start` would then be
+    describing a different reading frame than the bases being handed to it.
+    An overlapping selection falls through to the frame-1 reading, which
+    says so.
+    """
+    total = len(str(getattr(record, "seq", "") or ""))
+    if not total:
+        return None
+    # Topology matters: on a LINEAR record a two-part location is SPLICED,
+    # not an origin wrap, and `_feat_bounds` only knows that if it is told.
+    circ = _record_is_circular(record)
+    for feat in (getattr(record, "features", None) or []):
+        if str(getattr(feat, "type", "")) != "CDS":
+            continue
+        bounds = _feat_bounds(feat, total, circular=circ)
+        if bounds is None:
+            continue          # fuzzy / UnknownPosition location
+        fs, fe, _strand = bounds
+        if int(fs) == int(start) and int(fe) == int(end):
+            return feat
+    return None
+
+
+def _selection_protein(record, start: int, end: int, *,
+                        feature=None) -> "tuple[str, dict]":
+    """Translate ``[start, end)`` and SAY how the frame was chosen.
+
+    Returns ``(aa, basis)``. `basis` is never omitted, because the two
+    readings below answer different questions and a bare protein string
+    cannot be told apart:
+
+      * ``source: "cds_annotation"`` — the span is an annotated CDS (or the
+        caller passed one), so the translation runs through `_translate_cds`
+        with that feature's strand, `/codon_start`, exon list and
+        `/transl_table`. This is the protein the annotation claims, correct
+        across the origin, across introns and on the minus strand.
+      * ``source: "frame_1_forward"`` — an arbitrary region. There is no
+        annotation to take a frame from, so it reads frame 1 of the forward
+        strand and says that is what it did. Silently picking a frame and
+        presenting the result as "the translation" is the same
+        silence-instead-of-refusal shape `[INV-197]` removed elsewhere.
+
+    `basis["trailing_partial_codon"]` counts bases dropped at the 3' end
+    (0-2) instead of hiding them: a selection that is not a multiple of 3
+    is the normal case when someone drags a region, and the user should be
+    able to see that the last codon was incomplete rather than wonder why
+    the protein is one residue shorter than they expected.
+    """
+    full = str(getattr(record, "seq", "") or "").upper()
+    total = len(full)
+    feat = feature if feature is not None else _selection_cds_feature(
+        record, start, end)
+    if feat is not None and total:
+        try:
+            circ = _record_is_circular(record)
+            bounds = _feat_bounds(feat, total, circular=circ)
+            if bounds is None:
+                raise ValueError("unresolvable feature location")
+            fs, fe, strand = bounds
+            spans = _feat_spans(feat, total, circular=circ)
+            exons = None
+            if spans and len(spans) >= 4 and spans[3]:
+                exons = [(int(a), int(b)) for a, b in spans[3]]
+            quals = getattr(feat, "qualifiers", None) or {}
+
+            def _q(key, default):
+                raw = quals.get(key)
+                if isinstance(raw, (list, tuple)) and raw:
+                    raw = raw[0]
+                try:
+                    return int(str(raw))
+                except (TypeError, ValueError):
+                    return default
+            codon_start = _q("codon_start", 1)
+            table = _q("transl_table", 1)
+            aa = _translate_cds(full, int(fs), int(fe), int(strand or 1),
+                                exons, codon_start, table)
+            return aa, {
+                "source":                 "cds_annotation",
+                "strand":                 int(strand or 1),
+                "codon_start":            codon_start,
+                "transl_table":           table,
+                "exons":                  len(exons) if exons else 1,
+                "trailing_partial_codon": 0,
+                "note":                   ("translated through the CDS "
+                                           "annotation (strand, codon_start, "
+                                           "exons and table from the feature)"),
+            }
+        except (TypeError, ValueError, AttributeError, KeyError):
+            pass   # fall through to the honest frame-1 reading
+    sub = _selection_region_seq(record, start, end)
+    leftover = len(sub) % 3
+    aa = _translate_cds(sub, 0, len(sub) - leftover, 1, None, 1, 1) if sub else ""
+    return aa, {
+        "source":                 "frame_1_forward",
+        "strand":                 1,
+        "codon_start":            1,
+        "transl_table":           1,
+        "exons":                  1,
+        "trailing_partial_codon": leftover,
+        "note":                   ("no CDS annotation matches this exact "
+                                   "span, so frame 1 of the forward strand "
+                                   "was read"),
+    }
+
+
+def _selection_subrecord(record, start: int, end: int, *, name: str):
+    """A `SeqRecord` of ``[start, end)`` with its features clipped + re-based.
+
+    For the GenBank half of issue #29: exporting a region as `.gb` is only
+    worth more than FASTA if the annotations come with it, so each feature
+    is clipped to the span and rebased to 0 — the same job the digest does
+    when a cut lands inside a feature, so it borrows the same intron-aware
+    helpers (`_feat_dict_spans` → `_clip_spans` → `_feature_location_for_dict`,
+    `[INV-221]`) instead of re-deriving span arithmetic that has already been
+    got wrong once.
+
+    Consequences of borrowing that chain, all deliberate:
+      * a feature narrows to the hull of its SURVIVING exons, and one with
+        no exon left inside the span is DROPPED rather than emitted as a
+        zero-length annotation;
+      * a spliced feature keeps its exon structure, so a CDS clipped out of
+        a gene does not come back translating through its intron;
+      * the product is always LINEAR. A region cut out of a plasmid is a
+        linear piece of DNA, and stamping it `circular` would make the next
+        reader join its two ends.
+    """
+    # Biopython is imported lazily throughout this module (launch cost).
+    from Bio.Seq import Seq
+    from Bio.SeqRecord import SeqRecord
+    from Bio.SeqFeature import SeqFeature
+    sub = _selection_region_seq(record, start, end)
+    total = len(str(getattr(record, "seq", "") or ""))
+    rec = SeqRecord(Seq(sub), id=(name or "region")[:16],
+                    name=(name or "region")[:16],
+                    description=f"{name} region {int(start) + 1}..{int(end)}")
+    rec.annotations["molecule_type"] = "DNA"
+    rec.annotations["topology"] = "linear"
+    if not total or not sub:
+        return rec
+    wraps = int(end) < int(start)
+    circ = _record_is_circular(record)
+    out: list = []
+    for feat in (getattr(record, "features", None) or []):
+        if str(getattr(feat, "type", "")) == "source":
+            continue
+        try:
+            bounds = _feat_bounds(feat, total, circular=circ)
+            if bounds is None:
+                continue      # fuzzy / UnknownPosition location
+            fs, fe, strand = bounds
+            spans = _feat_dict_spans(
+                {"start": int(fs), "end": int(fe)}, total)
+            sp = _feat_spans(feat, total, circular=circ)
+            if sp and len(sp) >= 4 and sp[3]:
+                spans = [[int(a), int(b)] for a, b in sp[3]]
+        except (TypeError, ValueError, AttributeError):
+            continue
+        # Clip into the selection. A wrapping selection is two windows in
+        # ORIGINAL coordinates — [start, total) then [0, end) — and the
+        # second one rebases by `total - start`, not by `-start`.
+        kept: "list[list[int]]" = []
+        if wraps:
+            for a, b in _clip_spans(spans, int(start), total):
+                kept.append([a - int(start), b - int(start)])
+            for a, b in _clip_spans(spans, 0, int(end)):
+                kept.append([a + (total - int(start)),
+                             b + (total - int(start))])
+        else:
+            for a, b in _clip_spans(spans, int(start), int(end)):
+                kept.append([a - int(start), b - int(start)])
+        kept = [k for k in kept if k[1] > k[0]]
+        if not kept:
+            continue
+        # Merge spans that meet exactly at the seam. A feature that itself
+        # wraps the origin and sits fully inside a WRAPPING selection is
+        # clipped once per window, so its two arcs come back adjacent
+        # ([(5,10),(10,15)] for one 5..15 piece) — the same seam artefact
+        # `_gather_region_feats` peels off on the copy path. Emitting it
+        # unmerged writes `join(6..10,11..15)` into the GenBank file: a
+        # phantom junction where the DNA is continuous, and (per
+        # `[INV-221]`) two parts tiling with no gap is a SHAPE this
+        # codebase reads for meaning. Order is preserved and never sorted —
+        # that order is what distinguishes a wrap from a splice.
+        merged: "list[list[int]]" = []
+        for span in kept:
+            if merged and merged[-1][1] == span[0]:
+                merged[-1][1] = span[1]
+            else:
+                merged.append([span[0], span[1]])
+        kept = merged
+        fd: "dict[str, object]" = {"start": kept[0][0],
+                                    "end": kept[-1][1]}
+        if len(kept) > 1:
+            fd["parts"] = kept
+        try:
+            loc = _feature_location_for_dict(fd, len(sub), strand)
+        except (TypeError, ValueError):
+            continue
+        if loc is None:
+            continue
+        nf = SeqFeature(loc, type=str(getattr(feat, "type", "misc_feature")))
+        try:
+            nf.qualifiers = dict(getattr(feat, "qualifiers", None) or {})
+        except (TypeError, ValueError):
+            nf.qualifiers = {}
+        out.append(nf)
+    rec.features = out
+    return rec
+
+
 def _comp_base(base: str) -> str:
     """Complement ONE base, through the same `_IUPAC_COMP` table `_rc` uses.
 
@@ -28556,6 +28805,7 @@ terminal.*
 | Key | Action |
 |---|---|
 | `Ctrl+/` | Find a feature by name / type and jump the cursor to it |
+| `Ctrl+Shift+X` | Export the selected region (FASTA / GenBank, DNA or protein) |
 | `F6` | Construction-history viewer for the loaded plasmid |
 | `l` | Toggle feature connector lines |
 | `r` | Toggle the restriction-site overlay |
@@ -33144,6 +33394,96 @@ class GffExportModal(ModalScreen):
     @on(Button.Pressed, "#btn-gff-export-cancel")
     def _cancel_btn(self) -> None:
         self._dismiss_once(None)
+
+    def action_cancel(self) -> None:
+        self._dismiss_once(None)
+
+
+class SelectionExportModal(ModalScreen):
+    """Pick WHAT to export from the current selection (issue #29).
+
+    A chooser, not a writer: it dismisses with one of
+    `_SELECTION_EXPORT_KINDS` (or `None`) and the caller then chains to
+    `FastaExportModal` / `ExportGenBankModal`, which already own the
+    directory tree, the filename validation and the atomic write. Keeping
+    the two apart is what stops this becoming a fourth copy of the export
+    path picker.
+
+    The three options are explicit rather than a format × content matrix,
+    because two of the four combinations are not worth offering: a protein
+    GenBank record needs `molecule_type: protein` and a different feature
+    vocabulary, and nobody exporting a translated ORF wants the plasmid's
+    DNA annotations rebased onto residue coordinates. So protein exports as
+    FASTA, and GenBank is offered only for nucleotide — where it earns its
+    place by carrying the annotations.
+    """
+
+    # Chooses only; the modal it chains to does the filesystem work and
+    # carries the `_HOST_FILESYSTEM` refusal for the web demo ([INV-206]).
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel"),
+        Binding("tab",    "app.focus_next", "Next", show=False),
+    ]
+
+    def __init__(self, *, label: str, bp: int, span_text: str,
+                 has_cds: bool) -> None:
+        super().__init__()
+        self._label = label or "selection"
+        self._bp = int(bp)
+        self._span_text = span_text
+        self._has_cds = bool(has_cds)
+        self._dismissed: bool = False   # [INV-50]
+
+    def _dismiss_once(self, payload) -> None:
+        if self._dismissed:
+            return
+        self._dismissed = True
+        self.dismiss(payload)
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="sel-export-box"):
+            yield Static(" Export selection ", id="sel-export-title")
+            # `markup=False`: the label is a feature name read off a file,
+            # so a `[red]` in it must render literally rather than style
+            # the dialog — same rule the bulk-import toasts follow.
+            yield Static(f"{self._label} — {self._span_text} "
+                         f"({self._bp} bp)",
+                         id="sel-export-span", markup=False)
+            # Say which translation the protein option will produce BEFORE
+            # the user picks it. The frame is the whole question for an
+            # arbitrary drag, and finding out afterwards means re-exporting.
+            yield Static(
+                ("Protein: translated through the CDS annotation "
+                 "(strand / codon_start / exons)." if self._has_cds else
+                 "Protein: frame 1 of the forward strand — no CDS "
+                 "annotation matches this exact span."),
+                id="sel-export-basis",
+            )
+            with Vertical(id="sel-export-btns"):
+                yield Button("Nucleotide → FASTA", id="btn-sel-nt-fa",
+                              variant="primary")
+                yield Button("Nucleotide → GenBank (keeps annotations)",
+                              id="btn-sel-nt-gb")
+                yield Button("Protein → FASTA", id="btn-sel-aa-fa")
+                yield Button("Cancel", id="btn-sel-export-cancel")
+
+    def on_mount(self) -> None:
+        try:
+            self.query_one("#btn-sel-nt-fa", Button).focus()
+        except NoMatches:
+            pass
+
+    @on(Button.Pressed, "#btn-sel-nt-fa")
+    def _nt_fa(self, _) -> None: self._dismiss_once("nt-fasta")
+
+    @on(Button.Pressed, "#btn-sel-nt-gb")
+    def _nt_gb(self, _) -> None: self._dismiss_once("nt-genbank")
+
+    @on(Button.Pressed, "#btn-sel-aa-fa")
+    def _aa_fa(self, _) -> None: self._dismiss_once("aa-fasta")
+
+    @on(Button.Pressed, "#btn-sel-export-cancel")
+    def _cancel_btn(self, _) -> None: self._dismiss_once(None)
 
     def action_cancel(self) -> None:
         self._dismiss_once(None)
@@ -108179,6 +108519,106 @@ def _h_plasmid_overview(app, payload):
     return _agent_stamp_basis(out, basis)
 
 
+@_agent_endpoint("export-region")
+def _h_export_region(app, payload):
+    """Extract an arbitrary region as FASTA, GenBank or protein (issue #29).
+    Body: ``{start, end, kind?: "nt"|"protein"|"genbank", name?, entry?,
+    collection?}``.
+
+    The agent side-door for the GUI's Export-selection flow, so a script can
+    pull out "just this ORF" without reconstructing the slice itself.
+    Read-only: it returns the TEXT and writes no file, which keeps the
+    agent's filesystem surface unchanged.
+
+    * ``kind: "nt"`` (default) — the bases of ``[start, end)``, wrap-aware,
+      plus a one-record `fasta`.
+    * ``kind: "protein"`` — the translation, plus a `basis` block that says
+      HOW the frame was chosen. When the span is exactly an annotated CDS
+      the strand, `/codon_start`, exon list and `/transl_table` come from
+      that feature (so a minus-strand or spliced CDS is right); otherwise
+      it reads frame 1 of the forward strand and `basis.source` says
+      `frame_1_forward`. `basis.trailing_partial_codon` counts bases
+      dropped at the 3' end. Never guess the frame from a bare string —
+      read `basis`.
+    * ``kind: "genbank"`` — a LINEAR GenBank record of the region with its
+      annotations clipped and rebased, one feature per surviving
+      annotation; a feature left with no bases inside the span is dropped
+      rather than emitted empty, and a spliced one keeps its exons.
+
+    `end < start` means "across the origin" as everywhere else, and is
+    refused on a linear molecule rather than reinterpreted. Pass ``entry``
+    (+ optional ``collection``) to read a library entry without loading it,
+    exactly as `get-sequence` does."""
+    rec, basis_src, err = _agent_target_record(app, payload)
+    if err is not None:
+        return err
+    if rec is None:
+        return ({"error": "no plasmid is loaded"}, 422)
+    seq_full = str(getattr(rec, "seq", "") or "")
+    n = len(seq_full)
+    if not n:
+        return ({"error": "the record holds no bases"}, 422)
+    try:
+        if "start" not in payload or "end" not in payload:
+            raise KeyError("start/end")
+        start = _coerce_int(payload["start"], name="start")
+        end = _coerce_int(payload["end"], name="end")
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return ({"error": "missing or invalid 'start'/'end'"}, 400)
+    if isinstance(start, str):
+        return ({"error": start}, 400)
+    if isinstance(end, str):
+        return ({"error": end}, 400)
+    if not (0 <= start <= n) or not (0 <= end <= n):
+        return ({"error": f"start/end out of range [0, {n}]"}, 400)
+    if end < start and not _record_is_circular(rec):
+        return ({"error": "end < start means a span across the origin, and "
+                          "this molecule is LINEAR — no such span exists on "
+                          "it. Pass start <= end."}, 400)
+    if start == end:
+        return ({"error": "empty region (start == end)"}, 400)
+    kind = payload.get("kind", "nt")
+    if not isinstance(kind, str) or kind not in ("nt", "protein", "genbank"):
+        return ({"error": "'kind' must be one of 'nt', 'protein', "
+                          "'genbank'"}, 400)
+    raw_name = payload.get("name")
+    name = _sanitize_label(raw_name) if isinstance(raw_name, str) else ""
+    if not name:
+        # Same accessor the export actions use (a static on PlasmidApp), so
+        # the region's header carries the DISPLAY name rather than the
+        # LOCUS slug — `[INV-98]`.
+        name = (PlasmidApp._record_display_name(rec)
+                or getattr(rec, "name", "") or "region")
+    sub = _selection_region_seq(rec, start, end)
+    out = {
+        "ok": True, "kind": kind, "name": name,
+        "start": start, "end": end,
+        "start_1based": start + 1, "end_1based": end,
+        "bp": len(sub), "wraps": bool(end < start),
+    }
+    if basis_src:
+        out["basis_record"] = basis_src
+    if kind == "nt":
+        out["sequence"] = sub
+        out["fasta"] = f">{name} region {start + 1}..{end}\n{sub}\n"
+        return out
+    if kind == "protein":
+        aa, how = _selection_protein(rec, start, end)
+        out["protein"] = aa
+        out["aa"] = len(aa)
+        out["basis"] = how
+        out["fasta"] = f">{name} protein {start + 1}..{end}\n{aa}\n"
+        return out
+    subrec = _selection_subrecord(rec, start, end, name=name)
+    try:
+        out["genbank"] = _record_to_gb_text(subrec)
+    except (ValueError, TypeError, KeyError) as exc:
+        return ({"error": f"could not serialise the region as GenBank: "
+                          f"{exc}"}, 500)
+    out["features"] = len(subrec.features)
+    return out
+
+
 @_agent_endpoint("find-feature")
 def _h_find_feature(app, payload):
     """Find features on the LOADED plasmid by NAME — forgiving of case,
@@ -120854,6 +121294,10 @@ NcbiTaxonPickerModal { align: center middle; }
         # universal "find" reflex without colliding with Ctrl+F
         # (already bound to add-feature here).
         Binding("ctrl+slash",  "find_annotation",  "Find feature",  show=False, priority=True),
+        # Issue #29: export just the selected region. ctrl+shift+x
+        # because ctrl+x is cut and ctrl+e/ctrl+shift+e are taken
+        # by the chat export and the map-image export.
+        Binding("ctrl+shift+x", "export_selection", "Export selection", show=False, priority=True),
         # Off-footer (still bound). Alt+K ("Keep") is the terminal-safe
         # primary — Ctrl+Shift+A collapses to Ctrl+A (= Select all) on
         # terminals without the Kitty keyboard protocol ([PIT-14]), so it
@@ -126076,6 +126520,130 @@ NcbiTaxonPickerModal { align: center middle; }
             GffExportModal(self._current_record, default_path=default),
             callback=_on_done,
         )
+
+    @_action_log("app.export.selection")
+    def action_export_selection(self) -> None:
+        """Ctrl+Shift+X — export the SELECTED region (issue #29).
+
+        Click an ORF (or drag a selection), then write just that out as
+        FASTA or GenBank, nucleotide or translated. Resolves the selection
+        the same way `Ctrl+C` does — an AA-highlighted CDS wins over a drag
+        selection, because clicking a CDS's protein lane is a more specific
+        statement of intent than whatever range happened to be selected
+        before it — then chains to the existing export modals rather than
+        growing a fourth path picker.
+        """
+        if _demo_web_refuse(self, "Exporting files"):
+            return
+        if self._current_record is None:
+            self.notify("No plasmid loaded.", severity="warning")
+            return
+        try:
+            sp = self.query_one("#seq-panel", SequencePanel)
+        except NoMatches:
+            return
+        rec = self._current_record
+        total = len(str(rec.seq or ""))
+        aa_feat = getattr(sp, "_aa_highlight", None)
+        if isinstance(aa_feat, dict):
+            start = int(aa_feat.get("start", 0))
+            end = int(aa_feat.get("end", 0))
+            label = str(aa_feat.get("label") or aa_feat.get("type") or "CDS")
+        else:
+            sel = getattr(sp, "_user_sel", None) or getattr(
+                sp, "_sel_range", None)
+            if not sel:
+                self.notify(
+                    "No selection — click a feature or drag to select, "
+                    "then export.",
+                    severity="information",
+                )
+                return
+            start, end = int(sel[0]), int(sel[1])
+            label = (PlasmidApp._record_display_name(rec)
+                     or getattr(rec, "name", "") or "region")
+        if not total or start == end:
+            self.notify("Empty selection — nothing to export.",
+                        severity="information")
+            return
+        # A wrap is real on a circle and meaningless on a line. Refuse
+        # rather than reinterpret: the bases of a "wrapping" linear span
+        # are not one piece of DNA.
+        if end < start and not _record_is_circular(rec):
+            self.notify(
+                "That selection crosses the origin, but this molecule is "
+                "linear — no such region exists on it.",
+                severity="warning",
+            )
+            return
+        span_text = (f"bp {start + 1}..{end}" if end >= start else
+                     f"bp {start + 1}..{total} + 1..{end} (wraps origin)")
+        bp = len(_selection_region_seq(rec, start, end))
+        has_cds = _selection_cds_feature(rec, start, end) is not None
+
+        def _chain(kind):
+            if not kind:
+                return
+            safe = _safe_export_filename(label, "fa")
+            if kind == "nt-fasta":
+                self.push_screen(
+                    FastaExportModal(
+                        name=label,
+                        sequence=_selection_region_seq(rec, start, end),
+                        default_path=safe,
+                        subtitle=f"[{label}]  {span_text}  {bp} bp",
+                    ),
+                    callback=self._notify_region_export,
+                )
+            elif kind == "aa-fasta":
+                aa, how = _selection_protein(rec, start, end)
+                if not aa:
+                    self.notify(
+                        "Nothing to translate in that selection.",
+                        severity="warning",
+                    )
+                    return
+                note = ("CDS annotation" if how["source"] == "cds_annotation"
+                        else "frame 1, forward strand")
+                self.push_screen(
+                    FastaExportModal(
+                        name=f"{label} protein",
+                        sequence=aa,
+                        default_path=_safe_export_filename(
+                            f"{label}_protein", "fa"),
+                        subtitle=f"[{label}]  {len(aa)} aa  ({note})",
+                    ),
+                    callback=self._notify_region_export,
+                )
+            else:
+                subrec = _selection_subrecord(rec, start, end, name=label)
+                self.push_screen(
+                    ExportGenBankModal(
+                        subrec,
+                        default_path=_safe_export_filename(label, "gb"),
+                    ),
+                    callback=self._notify_region_export,
+                )
+
+        self.push_screen(
+            SelectionExportModal(
+                label=label, bp=bp, span_text=span_text, has_cds=has_cds,
+            ),
+            callback=_chain,
+        )
+
+    def _notify_region_export(self, summary) -> None:
+        """Shared success toast for the three region-export chains."""
+        if not summary:
+            return
+        path = summary.get("path", "?")
+        bp = summary.get("bp", 0)
+        feats = summary.get("features")
+        if feats is not None:
+            self._notify_success(
+                f"Exported {feats} features / {bp} bp → {path}", timeout=8)
+        else:
+            self._notify_success(f"Exported {bp} bp → {path}", timeout=8)
 
     @_action_log("app.export.fasta")
     def action_export_fasta(self) -> None:
@@ -131706,6 +132274,8 @@ NcbiTaxonPickerModal { align: center middle; }
                 ("Export as GFF3 (.gff3)...",    "export_gff"),
                 ("Export as .dna...", "export_commercialsaas"),
                 ("Export collection (bulk)...",  "export_collection"),
+                ("Export selection (region / protein)...",
+                                                  "export_selection"),
                 ("Export map image (.png / .svg)", "export_map_image"),
                 ("---",                          None),
                 ("Collections...",               "open_collections"),

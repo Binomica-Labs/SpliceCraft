@@ -245,6 +245,11 @@ _MODAL_CASES = [
     ("LibrarySearchModal",         lambda: sc.LibrarySearchModal()),
     ("FeatureSearchModal",         lambda: sc.FeatureSearchModal(
                                                _make_feats(), total=3000)),
+    ("SelectionExportModal",       lambda: sc.SelectionExportModal(
+                                               label="lacZ-alpha",
+                                               bp=324,
+                                               span_text="bp 1..324",
+                                               has_cds=True)),
     ("LoadPartSourceModal",        lambda: sc.LoadPartSourceModal()),
     ("NamePlasmidModal",           lambda: sc.NamePlasmidModal(
                                                "test_plasmid",
