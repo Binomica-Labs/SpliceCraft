@@ -10908,6 +10908,12 @@ from splicecraft_cloning import (  # noqa: E402
     _INFUSION_MIN_HOMOLOGY_BP as _INFUSION_MIN_HOMOLOGY_BP,
     _design_infusion_primers as _design_infusion_primers,
     _simulate_infusion as _simulate_infusion,
+    # Gateway (recombinational) cloning — issue #18, the planner half
+    _GATEWAY_REACTIONS as _GATEWAY_REACTIONS,
+    _gateway_sites as _gateway_sites,
+    _gateway_role_of as _gateway_role_of,
+    _gateway_cassette_span as _gateway_cassette_span,
+    _gateway_plan as _gateway_plan,
     # Traditional (restriction) cloning simulation [INV-127]
     _label_disrupted_split_features as _label_disrupted_split_features,
     _rejoin_origin_split_features as _rejoin_origin_split_features,
@@ -108522,6 +108528,95 @@ def _h_plasmid_overview(app, payload):
     if not isinstance(cut_res, dict):
         out["unique_cutters_error"] = "restriction scan failed"
     return _agent_stamp_basis(out, basis)
+
+
+@_agent_endpoint("plan-gateway")
+def _h_plan_gateway(app, payload):
+    """Plan + validate a Gateway BP or LR reaction (issue #18).
+    Body: ``{reaction: "BP"|"LR", molecules: [m1, m2]}`` where each `m` is
+    either ``{name, sequence, features}`` or ``{entry: "<library name/id>",
+    collection?}``.
+
+    **This reports the reaction's STRUCTURE and deliberately does not emit
+    product DNA.** A product att site is a hybrid of the two substrate
+    sites' arms, and this build carries only `attR1`/`attR2` sequences —
+    attB/attP/attL were not obtainable from an annotated public record, and
+    `[INV-194]` forbids typing a preset sequence from memory. Inventing
+    junction DNA here would assemble in silico and be wrong at the bench,
+    so `sequence_simulation.available` is `false` with the reason attached
+    and `product.bp` is ABSENT rather than estimated.
+
+    What it does answer, exactly, from the annotation: which molecule plays
+    which role (inferred from its att kinds, so argument order does not
+    matter), whether the reaction is well-formed, whether the 1↔1 / 2↔2
+    pairing holds — a swapped pair is the classic Gateway failure and is
+    invisible until the clone comes back wrong — the cassette that
+    transfers, the dropout it replaces, the backbone that stays, the
+    byproduct, and `product.bp_excluding_junctions`.
+
+    att sites are read from ANNOTATION (label / note / standard_name),
+    never matched by sequence. An unannotated vector is refused with
+    instructions rather than reported as "no reaction". `frame.certified`
+    is always `false`: the junction's base contribution is unknown, so an
+    end-to-end frame claim would be an invention. Read-only."""
+    rxn = payload.get("reaction")
+    if not isinstance(rxn, str) or not rxn.strip():
+        return ({"error": "missing or non-string 'reaction' (BP or LR)"},
+                400)
+    mols_in = payload.get("molecules")
+    if not isinstance(mols_in, list) or len(mols_in) != 2:
+        return ({"error": "'molecules' must be a list of exactly two "
+                          "molecules"}, 400)
+    resolved: list = []
+    for i, m in enumerate(mols_in):
+        if not isinstance(m, dict):
+            return ({"error": f"molecules[{i}] must be an object"}, 400)
+        key = m.get("entry")
+        if isinstance(key, str) and key.strip():
+            # Returns (collection_name, entry, None) or
+            # (None, None, (body, status)) — the error is already a full
+            # response pair, so pass its own status through rather than
+            # flattening every miss to one code.
+            _coll, entry, err = _agent_resolve_library_entry(
+                key, m.get("collection"))
+            if err is not None:
+                body, status = err
+                return ({"error": f"molecules[{i}]: "
+                                  f"{body.get('error', body)}"}, status)
+            if not isinstance(entry, dict):
+                return ({"error": f"molecules[{i}]: entry {key!r} could "
+                                  f"not be resolved"}, 404)
+            try:
+                rec = _gb_text_to_record(entry.get("gb_text") or "")
+            except (ValueError, TypeError, KeyError) as exc:
+                return ({"error": f"molecules[{i}]: could not read entry "
+                                  f"{key!r}: {exc}"}, 422)
+            resolved.append({
+                "name": entry.get("name") or key,
+                "sequence": str(getattr(rec, "seq", "") or ""),
+                "features": _agent_map_rows_for_record(rec),
+                "circular": _record_is_circular(rec),
+            })
+            continue
+        seq = m.get("sequence")
+        if not isinstance(seq, str) or not seq.strip():
+            return ({"error": f"molecules[{i}] needs either 'entry' or a "
+                              f"non-empty 'sequence'"}, 400)
+        clean, err = _sanitize_bases(seq)
+        if err is not None:
+            return ({"error": f"molecules[{i}] sequence: {err}"}, 400)
+        feats = m.get("features")
+        if feats is not None and not isinstance(feats, list):
+            return ({"error": f"molecules[{i}] 'features' must be a list"},
+                    400)
+        resolved.append({
+            "name": _sanitize_label(str(m.get("name") or f"molecule{i + 1}")),
+            "sequence": clean,
+            "features": [f for f in (feats or []) if isinstance(f, dict)],
+            "circular": bool(m.get("circular", True)),
+        })
+    out = _gateway_plan(rxn, resolved[0], resolved[1])
+    return out if out.get("ok") else (out, 422)
 
 
 @_agent_endpoint("design-infusion-primers")

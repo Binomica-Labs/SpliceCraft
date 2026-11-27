@@ -329,6 +329,17 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   read-only: it returns the text and writes no file. `end < start` means
   across the origin and is refused on a linear molecule. **Never infer the
   reading frame from a bare `protein` string — read `basis`.**
+- **Gateway (recombinational) cloning** — `plan-gateway`
+  (`{reaction: "BP"|"LR", molecules: [m1, m2]}`, each `m` either
+  `{name, sequence, features}` or `{entry}`) validates the reaction and
+  reports its STRUCTURE: inferred roles, the 1↔1/2↔2 pairing, the
+  transferring cassette, the dropout, the backbone and the byproduct. It
+  **does not emit product DNA** — `sequence_simulation.available` is
+  `false`, `product.bp` is absent (only the exact
+  `bp_excluding_junctions`), and `frame.certified` is always `false`,
+  because the product att sites are hybrids this build cannot size and
+  nothing is invented to fill the gap. att sites come from ANNOTATION; an
+  unannotated vector is refused with instructions. Read-only.
 - **Homology-directed cloning (In-Fusion)** — `design-infusion-primers`
   (`{vector, insert, start, end, homology_bp?, target_tm?}`) returns insert
   primers tailed with the LINEARIZED vector's own two ends, plus the

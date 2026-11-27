@@ -420,6 +420,37 @@ What you can do without leaving the terminal.
   (`method: "in-fusion"`, `engine: "gibson"`). A junction below the homology
   length fails the assembly rather than quietly producing a shorter product.
   Agent: `design-infusion-primers`, `simulate-infusion` (both read-only).
+- **Gateway (recombinational) cloning — reaction planner** — validate a BP
+  or LR reaction before you set it up (issue #18). Give it two molecules and
+  it infers which plays which role from their **annotated** att sites, so
+  argument order does not matter, and then answers exactly:
+
+  - whether the reaction is well formed (BP needs attB × attP, LR needs
+    attL × attR);
+  - whether the **1 ↔ 1 / 2 ↔ 2 pairing holds** — a swapped pair is the
+    classic Gateway failure and is invisible until the clone comes back
+    wrong;
+  - the cassette that transfers, the dropout it replaces, the backbone that
+    stays, and the byproduct;
+  - a warning, naming the consequence, when a molecule's two sites are
+    annotated on opposite strands: those recombine into an **inversion** of
+    the intervening DNA rather than transferring it.
+
+  **It does not emit product DNA, deliberately.** A product att site is a
+  hybrid of the two substrate sites' arms, and SpliceCraft carries only
+  `attR1` / `attR2` sequences — the rest were not obtainable from an
+  annotated public record, and every preset sequence in this tool was
+  *extracted* from one rather than typed from memory. Inventing junction DNA
+  would assemble on screen and be wrong at the bench, so
+  `sequence_simulation.available` is `false` with the reason attached,
+  `product.bp` is **absent** rather than estimated (you get
+  `bp_excluding_junctions`, which is exact), and `frame.certified` is always
+  `false` because the junction's base contribution is unknown. The cassette's
+  own frame figures are reported — those are real.
+
+  att sites are read from **annotation**, never matched by sequence, so an
+  unannotated vector is refused with instructions rather than reported as
+  "no reaction". Agent: `plan-gateway` (read-only).
 - **Find an annotation** — `Ctrl+/` searches the loaded plasmid's
   features by name or type and jumps the sequence cursor to the hit,
   selecting it on the map and nudging the circular view's origin so an

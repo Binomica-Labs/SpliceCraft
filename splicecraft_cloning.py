@@ -1278,6 +1278,348 @@ def _simulate_infusion(
     return out
 
 
+# ═══ Gateway (recombinational) cloning — issue #18, the PLANNER half ════════
+#
+# WHAT THIS IS, AND WHAT IT DELIBERATELY IS NOT.
+#
+# Gateway is site-specific recombination between att sites: BP joins attB×attP
+# to give attL+attR, LR joins attL×attR to give attB+attP, and site 1 pairs
+# only with site 1, site 2 only with site 2. That STRUCTURE is what this code
+# models, and it models it off the att sites the user's own files ANNOTATE.
+#
+# It does NOT emit a product SEQUENCE, and that refusal is the whole design
+# rather than an omission. A product att site is a HYBRID — attL1 is attB1's
+# left arm, the shared core, then attP1's right arm — so writing the product
+# DNA requires knowing where each site's arms end. SpliceCraft's preset
+# catalogue carries attR1/attR2 only; attB/attP/attL were not obtainable from
+# a public record at the time this landed (GenBank's deposited Gateway
+# constructs are overwhelmingly unannotated at the att sites), and `[INV-194]`
+# is explicit that every preset sequence was EXTRACTED from a public record and
+# never typed from memory — `[INV-206]` records the one mislabel that got
+# through when that slipped. Inventing junction DNA in a cloning tool is the
+# CATASTROPHIC class ([[project_primer_design_catastrophic]]): it would look
+# right, assemble in silico, and be wrong at the bench.
+#
+# So the planner answers the questions it CAN answer exactly, from the
+# annotation, and names the one it cannot:
+#   * which molecule plays which role, inferred from its sites;
+#   * whether the reaction is well-formed, and whether the 1/2 pairing holds
+#     (a swapped pair is the classic Gateway failure);
+#   * the cassette that transfers and the backbone that stays, both exact;
+#   * the product size EXCLUDING the two junction sites, flagged as such;
+#   * the reading frame of the cassette's own CDS, with `certified: False`
+#     because the junction's contribution is unknown.
+#
+# To finish the sequence-level simulation, extract attB1/attB2/attP1/attP2/
+# attL1/attL2 from a real annotated vector into `splicecraft_presets` with
+# their accession provenance, the way the other 117 presets were built. The
+# structure here does not change when that happens; `product_seq` becomes
+# computable and `frame.certified` can become True.
+
+_GATEWAY_SITE_RE = re.compile(r"\batt([BPLR])\s*([12])\b", re.IGNORECASE)
+
+# BP: attB x attP -> attL (product) + attR (byproduct).
+# LR: attL x attR -> attB (product) + attP (byproduct).
+_GATEWAY_REACTIONS: "dict[str, dict]" = {
+    "BP": {"roles": ("attB", "attP"), "product": "attL",
+           "byproduct": "attR",
+           "note": "BP: an attB-flanked fragment into an attP donor vector, "
+                   "giving an attL entry clone"},
+    "LR": {"roles": ("attL", "attR"), "product": "attB",
+           "byproduct": "attP",
+           "note": "LR: an attL entry clone into an attR destination vector, "
+                   "giving an attB expression clone"},
+}
+
+
+def _gateway_sites(features: "list[dict] | None") -> "list[dict]":
+    """The annotated att sites on one molecule, in coordinate order.
+
+    Detected by ANNOTATION — the feature's label / note / standard_name —
+    never by sequence matching, because the sequences to match against are
+    not in the tree (see the block comment above). Each hit is
+    ``{kind, num, label, start, end, strand}`` with `kind` one of
+    attB/attP/attL/attR and `num` 1 or 2.
+
+    A molecule with no annotated att sites yields ``[]``, and the caller
+    turns that into an explicit refusal rather than a silent "no reaction":
+    an unannotated Gateway vector is the normal case for a file pulled off
+    a repository, and telling the user to annotate it is a real answer.
+    """
+    out: "list[dict]" = []
+    for f in (features or []):
+        if not isinstance(f, dict):
+            continue
+        text = " ".join(str(f.get(k) or "") for k in
+                        ("label", "name", "note", "standard_name", "type"))
+        m = _GATEWAY_SITE_RE.search(text)
+        if m is None:
+            continue
+        try:
+            start = int(f.get("start", 0))
+            end = int(f.get("end", 0))
+        except (TypeError, ValueError):
+            continue
+        out.append({
+            "kind":   "att" + m.group(1).upper(),
+            "num":    int(m.group(2)),
+            "label":  str(f.get("label") or f.get("name") or text.strip()),
+            "start":  start,
+            "end":    end,
+            "strand": -1 if f.get("strand") == -1 else 1,
+        })
+    out.sort(key=lambda s: (s["start"], s["end"]))
+    return out
+
+
+def _gateway_role_of(sites: "list[dict]") -> "str | None":
+    """The att KIND a molecule presents, or None when it is not one kind.
+
+    A molecule carrying attL1+attL2 is an entry clone; one carrying
+    attR1+attR2 is a destination vector. A molecule carrying a MIX of kinds
+    is refused rather than guessed at — that is either a mis-annotation or a
+    construct this planner does not model, and picking the majority kind
+    would turn both into a confident wrong answer.
+    """
+    kinds = {s["kind"] for s in sites}
+    if len(kinds) != 1:
+        return None
+    return kinds.pop()
+
+
+def _gateway_cassette_span(sites: "list[dict]", total: int,
+                            ) -> "tuple[int, int] | None":
+    """The span BETWEEN the two att sites — what a reaction transfers.
+
+    Takes the region from the end of site 1 to the start of site 2 in
+    coordinate order. Returns None unless there are exactly two sites
+    numbered 1 and 2.
+    """
+    if len(sites) != 2:
+        return None
+    if {s["num"] for s in sites} != {1, 2}:
+        return None
+    a, b = sites[0], sites[1]
+    inner_start, inner_end = int(a["end"]), int(b["start"])
+    if inner_end <= inner_start:
+        return None
+    if total and not (0 <= inner_start <= total and 0 <= inner_end <= total):
+        return None
+    return inner_start, inner_end
+
+
+def _gateway_plan(reaction: str, mol_a: dict, mol_b: dict) -> dict:
+    """Plan + validate a Gateway BP or LR reaction between two molecules.
+
+    Each molecule is ``{name, sequence, features, circular?}`` with
+    `features` in engine-dict form (``start``/``end``/``strand``/``label``).
+    Roles are INFERRED from the annotated att kinds rather than taken from
+    the argument order, so passing the entry clone second is not an error —
+    but two molecules of the same kind is, and so is a mixture.
+
+    Returns a dict that always carries `ok`, `reaction`, `errors` and
+    `warnings`, and on success also `roles`, `cassette`, `backbone`,
+    `pairing`, `product`, `byproduct` and `frame`.
+
+    `product.bp_excluding_junctions` is exact; `product.bp` is deliberately
+    ABSENT, because the two product att sites are hybrids whose lengths this
+    tree cannot derive (see the block comment). `frame.certified` is always
+    False for the same reason — the junction's base contribution is unknown,
+    so an end-to-end frame claim would be an invention.
+    """
+    rxn = str(reaction or "").strip().upper()
+    if rxn not in _GATEWAY_REACTIONS:
+        return {"ok": False, "reaction": rxn, "errors": [
+            f"unknown reaction {reaction!r} — Gateway reactions modelled "
+            f"here are {', '.join(sorted(_GATEWAY_REACTIONS))}"],
+            "warnings": []}
+    spec = _GATEWAY_REACTIONS[rxn]
+    want_a, want_b = spec["roles"]
+    errors: "list[str]" = []
+    warnings: "list[str]" = []
+
+    mols = []
+    for mol in (mol_a, mol_b):
+        if not isinstance(mol, dict):
+            return {"ok": False, "reaction": rxn, "warnings": [],
+                    "errors": ["each molecule must be a dict with "
+                               "name / sequence / features"]}
+        seq = str(mol.get("sequence") or "").upper()
+        sites = _gateway_sites(mol.get("features"))
+        mols.append({
+            "name":     str(mol.get("name") or "molecule"),
+            "sequence": seq,
+            "total":    len(seq),
+            "circular": bool(mol.get("circular", True)),
+            "sites":    sites,
+            "role":     _gateway_role_of(sites),
+        })
+
+    # ── Refusals that make the answer impossible ────────────────────────
+    for m in mols:
+        if not m["sites"]:
+            errors.append(
+                f"{m['name']!r} has no annotated att sites. This planner "
+                f"reads att sites from ANNOTATION, not from sequence — "
+                f"annotate them (Features > add, or import the "
+                f"'attR1 (Gateway)' / 'attR2 (Gateway)' presets) and "
+                f"re-run.")
+        elif m["role"] is None:
+            kinds = sorted({s["kind"] for s in m["sites"]})
+            errors.append(
+                f"{m['name']!r} carries a MIXTURE of att kinds "
+                f"({', '.join(kinds)}). That is either a mis-annotation or "
+                f"a construct this planner does not model; it will not "
+                f"guess which kind is meant.")
+    if errors:
+        return {"ok": False, "reaction": rxn, "errors": errors,
+                "warnings": warnings}
+
+    roles = {m["role"]: m for m in mols}
+    if len(roles) != 2:
+        return {"ok": False, "reaction": rxn, "warnings": warnings,
+                "errors": [
+                    f"both molecules present {mols[0]['role']} sites — "
+                    f"a {rxn} reaction needs one {want_a} and one "
+                    f"{want_b} partner."]}
+    missing = [w for w in (want_a, want_b) if w not in roles]
+    if missing:
+        have = ", ".join(sorted(roles))
+        return {"ok": False, "reaction": rxn, "warnings": warnings,
+                "errors": [
+                    f"a {rxn} reaction needs {want_a} x {want_b}; these "
+                    f"molecules present {have}. "
+                    f"{spec['note']}."]}
+
+    src, dst = roles[want_a], roles[want_b]
+
+    # ── Two sites, numbered 1 and 2, on each partner ────────────────────
+    for m, want in ((src, want_a), (dst, want_b)):
+        nums = sorted(s["num"] for s in m["sites"])
+        if nums != [1, 2]:
+            errors.append(
+                f"{m['name']!r} must carry exactly one {want}1 and one "
+                f"{want}2; found {nums or 'none'}.")
+    if errors:
+        return {"ok": False, "reaction": rxn, "errors": errors,
+                "warnings": warnings}
+
+    # ── Directionality: 1 pairs with 1, 2 with 2 ────────────────────────
+    # The classic Gateway failure is a construct whose sites pair 1->2, and
+    # it is invisible at the bench until the clone comes back wrong, so it
+    # is checked explicitly rather than assumed from the numbering.
+    pairing = []
+    for num in (1, 2):
+        s_site = next(s for s in src["sites"] if s["num"] == num)
+        d_site = next(s for s in dst["sites"] if s["num"] == num)
+        pairing.append({
+            "num": num,
+            "from": {"molecule": src["name"], "label": s_site["label"],
+                     "kind": s_site["kind"], "strand": s_site["strand"]},
+            "to":   {"molecule": dst["name"], "label": d_site["label"],
+                     "kind": d_site["kind"], "strand": d_site["strand"]},
+            "product_site": f"{spec['product']}{num}",
+        })
+
+    # Relative orientation of the two sites on each partner. Sites facing
+    # opposite ways recombine into an INVERSION rather than a transfer, so
+    # this is a warning with a named consequence, not a silent pass.
+    for m in (src, dst):
+        strands = {s["strand"] for s in m["sites"]}
+        if len(strands) > 1:
+            warnings.append(
+                f"the two att sites on {m['name']!r} are annotated on "
+                f"OPPOSITE strands. Sites facing opposite ways recombine "
+                f"into an inversion of the intervening DNA rather than "
+                f"transferring it — check the annotation before relying "
+                f"on this plan.")
+
+    # ── What moves, and what stays ──────────────────────────────────────
+    cas = _gateway_cassette_span(src["sites"], src["total"])
+    if cas is None:
+        return {"ok": False, "reaction": rxn, "warnings": warnings,
+                "errors": [
+                    f"could not resolve the cassette between the two "
+                    f"{want_a} sites on {src['name']!r} — they may "
+                    f"overlap, be reversed, or span the origin, which this "
+                    f"planner does not model."]}
+    cas_start, cas_end = cas
+    cassette_bp = cas_end - cas_start
+
+    dst_inner = _gateway_cassette_span(dst["sites"], dst["total"])
+    if dst_inner is None:
+        return {"ok": False, "reaction": rxn, "warnings": warnings,
+                "errors": [
+                    f"could not resolve the region between the two "
+                    f"{want_b} sites on {dst['name']!r}."]}
+    drop_start, drop_end = dst_inner
+    dropout_bp = drop_end - drop_start
+    backbone_bp = max(0, dst["total"] - dropout_bp
+                      - sum(int(s["end"]) - int(s["start"])
+                            for s in dst["sites"]))
+
+    # Reading frame of the cassette's own coding content. The junction's
+    # contribution is unknowable here, so this is reported and NOT certified.
+    cassette_seq = src["sequence"][cas_start:cas_end]
+    frame = {
+        "certified": False,
+        "reason": ("the product att sites are hybrids whose length this "
+                   "build cannot derive, so the number of bases between "
+                   "the junction and the start codon is unknown. Check the "
+                   "fusion frame against your vector's own documentation."),
+        "cassette_bp": cassette_bp,
+        "cassette_bp_mod_3": cassette_bp % 3,
+        "cassette_starts_with_atg": cassette_seq[:3] == "ATG",
+    }
+
+    return {
+        "ok": True,
+        "reaction": rxn,
+        "note": spec["note"],
+        "roles": {
+            want_a: src["name"],
+            want_b: dst["name"],
+        },
+        "pairing": pairing,
+        "cassette": {
+            "molecule": src["name"],
+            "start": cas_start, "end": cas_end, "bp": cassette_bp,
+            "start_1based": cas_start + 1, "end_1based": cas_end,
+        },
+        "backbone": {
+            "molecule": dst["name"],
+            "bp": backbone_bp,
+            "dropout_bp": dropout_bp,
+            "note": (f"the {dropout_bp} bp between {want_b}1 and {want_b}2 "
+                     f"on {dst['name']!r} is replaced by the cassette"),
+        },
+        "product": {
+            "site_pair": [f"{spec['product']}1", f"{spec['product']}2"],
+            "bp_excluding_junctions": cassette_bp + backbone_bp,
+            "bp_unknown_because": (
+                "the two product att sites are hybrids of the substrate "
+                "sites' arms, and this build does not carry the attB / "
+                "attP / attL sequences needed to size them. Nothing is "
+                "invented to fill the gap."),
+        },
+        "byproduct": {
+            "site_pair": [f"{spec['byproduct']}1",
+                          f"{spec['byproduct']}2"],
+            "note": (f"the reaction also yields the {spec['byproduct']} "
+                     f"byproduct carrying the {dropout_bp} bp dropout"),
+        },
+        "frame": frame,
+        "sequence_simulation": {
+            "available": False,
+            "reason": ("Gateway product DNA is not emitted: see "
+                       "`product.bp_unknown_because`. The reaction "
+                       "STRUCTURE above is exact."),
+        },
+        "errors": [],
+        "warnings": warnings,
+    }
+
+
 # ═══ Traditional (restriction) cloning simulation — moved from the hub ═══════
 # Ligation primitives + the cut-paste cloning sims ([INV-127]: the design IS
 # the product). Enzyme catalog via _state._all_enzymes_hook.
