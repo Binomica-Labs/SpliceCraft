@@ -39,8 +39,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     # business being a named `mode`.
     payload_override = None
 
-    def log_message(self, *a):          # keep pytest output clean
-        pass
+    # Signature matches `BaseHTTPRequestHandler.log_message` exactly —
+    # `*a` made `format` position-only and tripped pyright's
+    # reportIncompatibleMethodOverride, which is a release gate.
+    def log_message(self, format, *args):   # noqa: A002  (base class name)
+        """Swallow the per-request log line; keeps pytest output clean."""
 
     def do_GET(self):                   # noqa: N802  (stdlib casing)
         if type(self).payload_override is not None:
