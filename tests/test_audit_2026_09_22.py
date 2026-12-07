@@ -1407,3 +1407,96 @@ async def test_ctrl_s_preserves_map_mode_alignments_and_added_date(monkeypatch):
     assert entry["notes"] == "kept by hand"
     assert entry["source"] == "file:/somewhere/keeper.gb"
     assert entry["status"] == "VERIFIED"
+
+
+# ── [INV-237]: a COLD library cache is not an EMPTY library ─────────────────
+
+class TestColdLibraryCacheIsNotAnEmptyLibrary:
+    """`_flush_library_into_active_collection` returned early whenever
+    `_state._library_cache` was None. Cold is not empty — the live
+    `plasmid_library.json` still holds the authoritative content — so the
+    early return skipped the orphan rescue below it and the switch then
+    overwrote plasmids that no collection held.
+
+    It was first judged startup-only because a grep for the literal
+    `_library_cache = None` misses the registry-driven path: the restore
+    endpoints and `RestoreFromBackupModal` bust it through
+    `_MASTER_DELETE_CACHE_ATTRS` / `_bust_all_data_caches`.
+    """
+
+    def _ids(self, coll_name):
+        for c in sc._load_collections():
+            if c.get("name") == coll_name:
+                return [p["id"] for p in c.get("plasmids") or []]
+        return None
+
+    def _homes(self, pid):
+        return [c.get("name") for c in sc._load_collections()
+                if any((p or {}).get("id") == pid
+                       for p in c.get("plasmids") or [])]
+
+    def test_a_cold_cache_still_rescues_orphans_before_a_switch(self):
+        sc._save_collections([_coll("Work", ["w1", "w2", "w3"]),
+                              _coll("Other", ["o1"])])
+        sc._activate_collection("Work")
+        # The restore: `collections.json` comes back WITHOUT the active
+        # collection (the active pointer is a setting, so it still names it),
+        # and every cache is busted. Nothing reads the library in between —
+        # that is what leaves the cache cold when the switch arrives.
+        sc._save_collections([_coll("Other", ["o1"])])
+        sc._mark_mirror_dirty("restored a collections backup", "library")
+        sc._bust_all_data_caches()
+        assert sc._state._library_cache is None, "setup: cache must be cold"
+
+        sc._activate_collection("Other")
+
+        for pid in ("w1", "w2", "w3"):
+            assert self._homes(pid) == [sc._RECOVERED_PLASMIDS_COLLECTION], (
+                f"{pid} was destroyed by the switch")
+        assert self._ids("Other") == ["o1"]
+
+    def test_a_cold_cache_over_an_empty_live_file_changes_nothing(self):
+        """The other half of the fix. An empty live file must never read as
+        "the user deleted everything" and get flushed over a collection that
+        holds plasmids — and the switch must still go through."""
+        sc._save_collections([_coll("A", ["a1", "a2"]), _coll("B", ["b1"])])
+        sc._activate_collection("A")
+        sc._state._LIBRARY_FILE.unlink(missing_ok=True)   # nothing on disk
+        sc._bust_all_data_caches()
+        assert sc._state._library_cache is None
+
+        sc._activate_collection("B")                      # must not raise
+
+        assert self._ids("A") == ["a1", "a2"], "A was overwritten"
+        assert self._ids("B") == ["b1"]
+        assert sc._get_active_collection_name() == "B"
+        assert [e["id"] for e in sc._load_library()] == ["b1"]
+
+    def test_an_unreadable_library_cancels_the_switch_as_a_RuntimeError(
+            self):
+        """Hardening: warming a cold cache introduced a new failure path. If
+        the library can't be READ we cannot tell whether it holds the only
+        copy of anything, so the switch must be refused — and refused as the
+        `RuntimeError` this function documents, which is what carries the
+        "your work is still there" wording. A bare OSError was caught by
+        every caller too, but surfaced as "disk full" with no reassurance."""
+        import splicecraft_dataaccess as da
+        sc._save_collections([_coll("A", ["a1"]), _coll("B", ["b1"])])
+        sc._activate_collection("A")
+        sc._state._library_cache = None
+
+        def _boom(*a, **k):
+            raise OSError("library unreadable")
+
+        with pytest.MonkeyPatch.context() as mp:
+            # Scoped, never `monkeypatch.undo()` — that reverts conftest's
+            # data-dir sandbox mid-test (`test_save_safety`).
+            mp.setattr(da, "_load_library", _boom)
+            mp.setattr(sc, "_load_library", _boom)
+            with pytest.raises(RuntimeError, match="could not be read"):
+                sc._activate_collection("B")
+
+        sc._state._library_cache = None
+        assert sc._get_active_collection_name() == "A", "the pointer moved"
+        assert self._ids("A") == ["a1"]
+        assert self._ids("B") == ["b1"]

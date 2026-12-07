@@ -614,9 +614,15 @@ def _markup_safe_color(col: str) -> str:
     if not isinstance(col, str) or not col:
         return col
     if "[" in col or "]" in col:
-        # Drop the suspect value; the caller falls back to the
-        # palette default via `_resolve_feature_color`'s chain.
-        return _FEATURE_PALETTE[0]
+        # Drop the suspect value and fall back to the palette default —
+        # but NORMALISED, via this same function. Audit 2026-12-06: this
+        # returned `_FEATURE_PALETTE[0]` raw, i.e. the literal
+        # ``"color(39)"``, which is the exact value the docstring above
+        # promises to remove: `[bold color(39)]x[/]` raises MarkupError in
+        # Rich's lexer. The one branch meant to make a hostile colour safe
+        # was the one branch that handed back an unsafe one. The recursion
+        # terminates because no palette entry contains a bracket.
+        return _markup_safe_color(_FEATURE_PALETTE[0])
     if col.startswith("color("):
         canon = _normalise_color_input(col)
         if canon:

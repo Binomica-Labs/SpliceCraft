@@ -86,11 +86,28 @@ binding doesn't reach the app:
   kept as aliases where the terminal reports them.
 - `Alt+M` toggles **click-debug mode**: every keystroke + click is
   reported as a toast with the modifier set that actually arrived at
-  the app. Use this to identify what the terminal swallowed.
+  the app. Use this to identify what the terminal swallowed — it
+  diagnoses a dead `Alt+…` binding as readily as a swallowed
+  `Shift+click`.
 - For Shift+click terminals where Shift is consumed by selection,
   Ctrl+click is registered as a Shift+click synonym.
 - For Alt+combo terminals that send `Esc + key`, the app accepts
-  both `Alt+X` and `Esc X`.
+  both `Alt+X` and `Esc X`. **Typed by hand** this works too, but the
+  second key has to land within Textual's escape window — **100 ms**
+  by default — or the `Esc` is reported on its own. Raise it with the
+  `ESCDELAY` environment variable, in milliseconds:
+  `ESCDELAY=400 splicecraft`.
+- **macOS:** Option is *not* Alt by default — it composes characters
+  (Option+L types `¬`), so none of the `Alt+…` bindings arrive until the
+  terminal is told to send it. Terminal.app: Settings ▸ Profiles ▸
+  Keyboard ▸ *Use Option as Meta key*. iTerm2: Profiles ▸ Keys ▸ Left
+  Option ▸ *Esc+*. Ghostty: `macos-option-as-alt = right` in
+  `~/.config/ghostty/config` — with the key unset Ghostty decides by
+  **keyboard layout**, so a UK-layout Mac can behave differently from a
+  US one on the same build (`ghostty +show-config | grep option-as-alt`
+  shows what is active). Setting `left`/`right` dedicates one Option key
+  to Alt and leaves the other composing characters. The `?` overlay
+  shows this note in-app when running on macOS.
 
 See `RELEASE_CHECKLIST.md` for the per-terminal smoke matrix the
 maintainer runs before each release.

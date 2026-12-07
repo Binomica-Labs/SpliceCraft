@@ -206,12 +206,18 @@ _FEATURE_PRESETS: list[dict] = [
         "category":     "Promoter (bacterial)",
         "strand":       1,
         "color":        "#00CED1",
-        "description":  "Tetracycline-repressed promoter from the Tn10 tet "
-                        "regulon. Repressed by TetR and de-repressed by "
-                        "anhydrotetracycline.",
+        "description":  "Tetracycline-inducible promoter + leader of a "
+                        "tetL-type efflux gene. Induction is by ribosome-"
+                        "mediated translational attenuation of the MKCNE "
+                        "leader peptide — NOT the Tn10 TetR/tetO system: "
+                        "this sequence carries no tet operator (8/19 "
+                        "mismatches to the nearest operator consensus), so "
+                        "TetR does not bind it and anhydrotetracycline does "
+                        "not act on it. For TetR-regulated parts use 'tet "
+                        "operator (tetO2)' or 'TetR/TetA (tetA)'.",
         "source":       "GenBank PZ366119.1; identical sequence annotated "
                         "'pTetL' in 4 independent records",
-        "aliases":      ["tet promoter", "pTet"],
+        "aliases":      ["tetL promoter", "PtetL"],
         "sequence":     "CGTTCAACAAACGGGCCATATTGTTGTATAAGTGATGAAATACTGAATTTAAAACTTAGT"
                         "TTATATGTGGTAAAATGTTTTAATCAAGTTTAGGAGGAATTAATTATGAAGTGTAATGAA"
                         "TAATGAATGTAACAGGGTTCAATTAAAAGAGGGAAGCGTATCATTAACCCTATAAACTAC"

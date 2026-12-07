@@ -1979,11 +1979,61 @@ _MIGRATE_TRUST_SETTING_KEYS: "frozenset[str]" = frozenset({
 })
 
 
+def _trust_key(entry) -> "str | None":
+    """This entry's settings key, when it is one of the trust keys.
+
+    `key` arrives from a file someone can SEND you, so it is not necessarily
+    a string, and `entry.get("key") in _MIGRATE_TRUST_SETTING_KEYS` raises
+    `TypeError: unhashable type` on a list or a dict. That matters because
+    the strip runs AFTER `_restore_pre_update_snapshot` has already landed
+    the archive's settings.json: one junk entry aborted
+    `_reapply_trust_settings` and left the ARCHIVE's `babs_system` /
+    `babs_home` / `ot2_host` / `hmm_db_path` in force on this machine —
+    precisely the adoption the strip exists to prevent, and measured
+    (`babs_system` kept the archive's prompt). Pre-stripping the staged file
+    instead is not an option: the snapshot restore sha256-verifies every file
+    against the manifest, so editing it there would defeat the integrity
+    check. So the strip stays after the restore and is made total. [INV-237]
+    """
+    if not isinstance(entry, dict):
+        return None
+    k = entry.get("key")
+    if isinstance(k, str) and k in _MIGRATE_TRUST_SETTING_KEYS:
+        return k
+    return None
+
+
 def _read_trust_settings() -> "dict[str, dict]":
     """This machine's settings.json entries for the trust keys."""
     entries, _warn = _safe_load_json(_state._SETTINGS_FILE, "Settings")
-    return {e["key"]: dict(e) for e in entries
-            if isinstance(e, dict) and e.get("key") in _MIGRATE_TRUST_SETTING_KEYS}
+    out: "dict[str, dict]" = {}
+    for e in entries:
+        k = _trust_key(e)
+        if k is not None:
+            out[k] = dict(e)
+    return out
+
+
+def _purge_trust_settings() -> "list[str]":
+    """Last resort: delete every trust key from settings.json.
+
+    Used only when `_reapply_trust_settings` could not complete. Absence is
+    the safe state — each key falls back to its schema default — whereas
+    leaving the archive's value in force is the one outcome that must not
+    happen. Returns the keys removed."""
+    entries, _warn = _safe_load_json(_state._SETTINGS_FILE, "Settings")
+    out: list = []
+    removed: "list[str]" = []
+    for e in entries:
+        k = _trust_key(e)
+        if k is not None:
+            removed.append(k)
+            continue
+        out.append(e)
+    if removed:
+        _safe_save_json(_state._SETTINGS_FILE, out, "Settings")
+        _state._settings_cache = None
+    return sorted(set(removed))
 
 
 def _reapply_trust_settings(prior: "dict[str, dict]") -> "list[str]":
@@ -1996,8 +2046,8 @@ def _reapply_trust_settings(prior: "dict[str, dict]") -> "list[str]":
     for e in entries:
         if not isinstance(e, dict):
             continue
-        k = e.get("key")
-        if k in _MIGRATE_TRUST_SETTING_KEYS:
+        k = _trust_key(e)
+        if k is not None:
             seen.add(k)
             mine = prior.get(k)
             if mine is None or mine.get("value") != e.get("value"):
@@ -2147,7 +2197,22 @@ def _import_migrate_archive(zip_path: "str | Path") -> dict:
         summary = _restore_pre_update_snapshot(
             staging, exclude_dir_attrs=frozenset({"_PLUGINS_DIR"}),
             all_or_nothing=True)
-        summary["kept_local_settings"] = _reapply_trust_settings(prior_trust)
+        try:
+            summary["kept_local_settings"] = _reapply_trust_settings(
+                prior_trust)
+        except BaseException as exc:
+            # Fail CLOSED. This strip is the only thing between a file
+            # someone sent you and this machine's BABS / robot / egress
+            # gates, and it runs after the restore has already landed them,
+            # so "it raised" must not mean "the archive's values stand".
+            # Delete the trust keys outright instead — absence falls back to
+            # each key's schema default. [INV-237]
+            _log.exception("migrate import: trust-strip failed — deleting "
+                           "the trust keys rather than keeping the "
+                           "archive's")
+            summary["kept_local_settings"] = []
+            summary["stripped_trust_keys"] = _purge_trust_settings()
+            summary["trust_strip_error"] = str(exc)
         summary["marker"] = marker
         _log_event(
             "migrate.import.ok",

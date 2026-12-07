@@ -1209,10 +1209,15 @@ class _RNAModel:
         """Bound-state heterodimer free energy of strands A & B (kcal/mol).
         Concatenates A+B with an inter-strand cut and computes the BOUND
         complex (DuplexInit always paid — the ribosome-bound state).
-        Matches ViennaRNA RNAcofold on binding duplexes; intra-strand
-        structure inside the duplex (the footprint) is forbidden, which is
-        the constrained bound state the translation-initiation model
-        uses. Energy only (no traceback)."""
+        Matches ViennaRNA RNAcofold on binding duplexes.
+
+        BOUND means at least one base pair ACROSS the cut; intra-strand
+        structure elsewhere is allowed (forbidding it would be a different,
+        worse model). A loop's unpaired stretch may not span the cut. Until
+        2026-12-06 this said intra-strand structure "is forbidden" and
+        enforced neither clause: it minimised over the concatenation, so one
+        strand's hairpin could be the answer — see the exterior-loop comment
+        below. Energy only (no traceback)."""
         s = a_seq + b_seq
         cut = len(a_seq)
         n = len(s)
@@ -1270,18 +1275,62 @@ class _RNAModel:
                         if c < m:
                             m = c
                 M[i][j] = m
-        F = [0] * n
+        # Exterior loop, SPLIT by whether the structure uses a pair across
+        # the cut: `F_free` never does, `F_bound` does at least once.
+        #
+        # One `F` array answered "the MFE of A+B concatenated", which
+        # includes structures with NO inter-strand pair at all — so a
+        # HAIRPIN inside one strand was returned as a binding energy, with
+        # DuplexInit added on top. Measured: a 9-nt UNCG tetraloop against
+        # the 16S anti-SD tail gave −1.70 kcal/mol with no Shine-Dalgarno on
+        # either side (unstructured C9 gives +4.10), landing in
+        # `_rbs_strength` as `dg_hybrid = −2.1` and inflating the reported
+        # RBS strength; the public `cofold-rna` endpoint likewise answered
+        # −2.80 for two strands with no possible inter-strand pair while
+        # documenting itself as a heterodimer ΔG. For the RBS model it is
+        # also a DOUBLE count, since `ΔG_mRNA` already charges the mRNA's own
+        # folding separately.
+        #
+        # The split is EXACT because only a `V[i][j]` with `i < cut <= j` can
+        # contain a cross-cut pair: a component wholly inside one strand
+        # cannot reach the other. [INV-237]
+        F_free = [0] * n
+        F_bound = [INF] * n
         for j in range(1, n):
-            best = F[j - 1]
+            best_free = F_free[j - 1]
+            best_bound = F_bound[j - 1]
             for i in range(0, j):
-                if V[i][j] < INF:
-                    prev = F[i - 1] if i > 0 else 0
-                    c = prev + V[i][j] + self._d2_ext(s, i, j, n)
-                    if c < best:
-                        best = c
-            F[j] = best
+                if V[i][j] >= INF:
+                    continue
+                contrib = V[i][j] + self._d2_ext(s, i, j, n)
+                prev_free = F_free[i - 1] if i > 0 else 0
+                if i < cut <= j:
+                    # Spans the cut ⇒ bound, whatever preceded it. The
+                    # prefix [0, i) lies wholly in A here, so it cannot
+                    # itself hold a cross pair and `F_bound[i-1]` is INF —
+                    # no second term to consider.
+                    c = prev_free + contrib
+                    if c < best_bound:
+                        best_bound = c
+                else:
+                    c = prev_free + contrib
+                    if c < best_free:
+                        best_free = c
+                    # A component inside B, after a duplex upstream of it,
+                    # keeps the complex bound.
+                    prev_bound = F_bound[i - 1] if i > 0 else INF
+                    if prev_bound < INF and prev_bound + contrib < best_bound:
+                        best_bound = prev_bound + contrib
+            F_free[j] = best_free
+            F_bound[j] = best_bound
         # + DuplexInit (Turner-2004 Misc, +4.10 kcal) for the bound state.
-        return (F[n - 1] + 410) / 100.0
+        # When NO cross-cut pair is possible at all (poly-A vs poly-A), the
+        # forced bound state simply has no favourable structure: DuplexInit
+        # alone. That is the "high, unfavourable ΔG rather than reporting
+        # 'unbound'" this contract promises, and the value such pairs
+        # already returned.
+        fb = F_bound[n - 1]
+        return ((fb if fb < INF else 0) + 410) / 100.0
 
 
 _RNA_MODEL_SINGLETON = None
@@ -1348,8 +1397,11 @@ def _rna_cofold(seq_a, seq_b, *, max_len=_RNA_COFOLD_MAX_LEN):
     to an mRNA window). DNA `T` is read as `U`. The bound state is forced
     (DuplexInit always paid), matching ViennaRNA RNAcofold on binding
     duplexes; a weak / non-complementary pair returns a high (unfavorable)
-    ΔG rather than reporting 'unbound'. Raises ValueError on empty /
-    ambiguous / over-length input."""
+    ΔG rather than reporting 'unbound' — `+4.10` exactly, DuplexInit alone,
+    when the two strands cannot form a single pair. The energy is the
+    INTER-strand one: a hairpin inside either strand is no longer reported
+    as binding ([INV-237]). Raises ValueError on empty / ambiguous /
+    over-length input."""
     a = _rna_normalize(seq_a)
     b = _rna_normalize(seq_b)
     if len(a) + len(b) > max_len:

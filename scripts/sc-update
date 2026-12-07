@@ -23,13 +23,33 @@
 # cache the whole time.
 set -u
 
-su - demo -c 'pipx upgrade splicecraft --pip-args=--no-cache-dir' \
-    >> /home/demo/upgrade.log 2>&1
+# This script runs as ROOT (root's cron + `ssh root@<droplet> sc-update`), so
+# every redirection it performs is a root write. The log redirect used to sit
+# out here, which made root append into ANOTHER account's home: replace
+# ~demo/upgrade.log with a symlink and root's append lands wherever it points.
+# Doing the redirect INSIDE the `su` shell makes the write happen as `demo`,
+# so the only account that can influence that path is the one that owns it.
+su - demo -c 'pipx upgrade splicecraft --pip-args=--no-cache-dir \
+    >> "$HOME/upgrade.log" 2>&1'
 
 systemctl restart splicecraft-demo
 
 VER=$(su - demo -c 'pipx list --short' 2>/dev/null | awk '/^splicecraft /{print $2}')
 # Only rewrite version.txt when the version is actually readable: a blank file
 # would make the landing page's chip claim the demo is running nothing.
-[ -n "$VER" ] && printf '%s\n' "$VER" > /var/www/splicecraft/version.txt
-chmod a+r /var/www/splicecraft/version.txt 2>/dev/null || true
+if [ -n "$VER" ]; then
+    SC_WWW=/var/www/splicecraft
+    SC_VER_FILE=$SC_WWW/version.txt
+    # Never write THROUGH a symlink as root, and never truncate the live file
+    # in place — a reader could otherwise catch it empty and the chip would
+    # claim the demo is running nothing. Write a sibling, then rename.
+    if [ -L "$SC_VER_FILE" ]; then
+        printf 'sc-update: %s is a symlink; refusing to write it\n' \
+            "$SC_VER_FILE" >&2
+        exit 1
+    fi
+    SC_TMP=$(mktemp "$SC_WWW/.version.XXXXXX") || exit 1
+    printf '%s\n' "$VER" > "$SC_TMP"
+    chmod a+r "$SC_TMP"
+    mv -f "$SC_TMP" "$SC_VER_FILE"
+fi

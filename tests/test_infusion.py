@@ -255,3 +255,99 @@ class TestInfusionEndpoints:
                           "amplicon": VEC[-4:] + INSERT + VEC[:4]})
         assert out["ok"] is False
         assert out["errors"]
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Audit 2026-11-27 — degenerate-input sweep over this pass's surfaces
+# ══════════════════════════════════════════════════════════════════════════
+
+class TestInfusionAuditRegressions:
+    """Found by probing degenerate inputs after the feature was written, in
+    the pattern `[INV-225]` records for "edge case, harden"."""
+
+    def test_zero_or_negative_homology_cannot_fake_an_assembly(self):
+        """THE finding. `min_overlap=0` made the Gibson engine accept every
+        junction unconditionally, so an amplicon sharing NO homology with
+        the vector came back `success: True` with a 186 bp product and
+        `overlaps: [0, 0]` — a circle no enzyme would make, reported as a
+        clean assembly. The designer refused homology below 10 but the
+        SIMULATOR validated nothing, and the agent endpoint only
+        type-checked, so a client could reach it."""
+        bogus = "GGGGGGGGG" + INSERT + "CCCCCCCCC"   # no homology to VEC
+        for h in (0, -1, -5):
+            sim = sc._simulate_infusion(VEC, bogus, homology_bp=h)
+            assert sim["success"] is False, h
+            assert sim["errors"], h
+            assert not sim.get("product_seq"), h
+
+    def test_the_refusal_keeps_the_normal_result_shape(self):
+        """Routed through `_gibson_failure` so a caller reading
+        `success` / `errors` needs no special case."""
+        sim = sc._simulate_infusion(VEC, "ACGT" * 30, homology_bp=0)
+        for key in ("success", "circular", "errors", "warnings"):
+            assert key in sim, key
+        assert sim["method"] == "in-fusion"
+        assert sim["engine"] == "gibson"
+
+    def test_a_bool_homology_is_refused_not_read_as_one(self):
+        """`isinstance(True, int)` is True, so a stray bool otherwise
+        reads as 1 bp — the bool trap `[INV-225]` records."""
+        d = sc._design_infusion_primers(VEC, TPL, START, END,
+                                        homology_bp=True)
+        assert "integer" in d["error"]
+        sim = sc._simulate_infusion(VEC, "ACGT" * 30, homology_bp=True)
+        assert sim["success"] is False
+        assert "integer" in sim["errors"][0]
+
+    def test_a_region_past_the_template_end_is_refused_not_clamped(self):
+        """`end=99999` on a 62 bp template silently produced
+        `template[5:]`: the user asked for a region that does not exist
+        and got a different one, with no word said — the same silence
+        class as issue #31."""
+        d = sc._design_infusion_primers(VEC, TPL, 5, 99999)
+        assert "outside the" in d["error"]
+        assert str(len(TPL)) in d["error"]
+
+    def test_a_negative_start_is_refused(self):
+        d = sc._design_infusion_primers(VEC, TPL, -5, 40)
+        assert "error" in d
+
+    def test_a_legitimate_wrap_is_still_allowed(self):
+        """The insert template may itself be a plasmid, so `end < start`
+        must stay legal — the range check must not outlaw it."""
+        d = sc._design_infusion_primers(VEC, TPL, len(TPL) - 10, 30)
+        assert "outside the" not in d.get("error", "")
+
+    def test_degenerate_sequences_fail_cleanly(self):
+        for vec, amp in (("", "ACGT" * 20), (VEC, ""), ("", ""),
+                         ("A", "ACGT" * 20), (VEC, VEC)):
+            sim = sc._simulate_infusion(vec, amp)
+            assert sim["success"] is False
+            assert isinstance(sim.get("errors"), list)
+
+    def test_an_absurdly_large_homology_fails_rather_than_raising(self):
+        sim = sc._simulate_infusion(VEC, "ACGT" * 30, homology_bp=10 ** 6)
+        assert sim["success"] is False
+
+
+class TestInfusionAudit20261206:
+    def test_an_arm_past_the_synthesis_budget_is_refused(self):
+        """A homology arm at or past `_PRIMER_MAX_OLIGO_LEN` leaves no room
+        for a binding region, so the designer used to return an oligo
+        hundreds of bases long with nothing said."""
+        vec = "ACGT" * 2000
+        tpl = "TTGC" * 200
+        out = sc._design_infusion_primers(vec, tpl, 0, 400, homology_bp=200)
+        assert "error" in out
+        assert "no room to anneal" in out["error"]
+
+    def test_a_huge_target_tm_is_a_400_not_a_500(self):
+        """`float(10**400)` raises OverflowError, which the handler did not
+        catch — so the endpoint answered 500 for a bad request."""
+        fn, _w = sc._state._AGENT_HANDLERS["design-infusion-primers"]
+        out = fn(None, {"vector": "ACGT" * 100, "insert": "TTGC" * 50,
+                        "start": 0, "end": 100,
+                        "target_tm": 10 ** 400})
+        body, status = out if isinstance(out, tuple) else (out, 200)
+        assert status == 400, (status, body)
+        assert "target_tm" in body.get("error", "")

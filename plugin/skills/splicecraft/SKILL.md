@@ -1,6 +1,6 @@
 ---
 name: splicecraft
-description: Drive SpliceCraft — a terminal plasmid-map viewer, sequence editor and molecular-cloning workbench — through its localhost agent API (~303 endpoints via `splicecraft-cli`). Use this whenever the work involves plasmids, vectors, constructs or a `.gb`/`.gbk`/`.dna` file — annotating a sequence, designing or checking primers, simulating a Golden Gate / Golden Braid / MoClo / Gibson / restriction clone, codon-optimizing a protein, scanning restriction sites or regulatory elements, designing CRISPR guides, verifying a build against sequencing reads, driving an Opentrons OT-2, or managing a plasmid library. Use it even when the user doesn't name SpliceCraft — if `splicecraft-cli` is on PATH it is almost certainly the right tool, and it beats hand-rolling Biopython because it simulates the actual bench steps and keeps the user's real library consistent.
+description: Drive SpliceCraft — a terminal plasmid-map viewer, sequence editor and molecular-cloning workbench — through its localhost agent API (~307 endpoints via `splicecraft-cli`). Use this whenever the work involves plasmids, vectors, constructs or a `.gb`/`.gbk`/`.dna` file — annotating a sequence, designing or checking primers, simulating a Golden Gate / Golden Braid / MoClo / Gibson / restriction clone, codon-optimizing a protein, scanning restriction sites or regulatory elements, designing CRISPR guides, verifying a build against sequencing reads, driving an Opentrons OT-2, or managing a plasmid library. Use it even when the user doesn't name SpliceCraft — if `splicecraft-cli` is on PATH it is almost certainly the right tool, and it beats hand-rolling Biopython because it simulates the actual bench steps and keeps the user's real library consistent.
 ---
 
 # Driving SpliceCraft
@@ -71,16 +71,17 @@ once at the start instead of discovering the mode from a 409.
 
 **Reading the library on that path.** `load-entry` is a *write* — it reseats
 the canvas the user is looking at — so it 409s here. Don't ask them to quit:
-ten reads take an optional **`entry`** (a library entry's name or id) and
-answer about that entry without touching the canvas:
+twelve reads take an optional **`entry`** (a library entry's name or id)
+and answer about that entry without touching the canvas:
 
 ```bash
 splicecraft-cli call plasmid-overview --json '{"entry": "pUC19"}'
 splicecraft-cli call find-feature --json '{"entry": "pUC19", "name": "lacZ alpha"}'
 ```
 
-`get-sequence` `plasmid-overview` `features` `get-feature` `find-feature`
-`list-restriction-sites` `find-orfs` `simulate-gel` `get-history` — add
+`get-sequence` `plasmid-overview` `features` `list-features` `get-feature`
+`find-feature` `list-restriction-sites` `find-orfs` `simulate-gel`
+`get-history` `check-acceptor-vector` `export-region` — add
 `collection` to pin which collection you mean. The answer names the `entry`
 and `collection` back, so you can always tell what a result describes. An
 endpoint that doesn't take `entry` refuses it rather than quietly answering
@@ -276,6 +277,9 @@ field that says what it really means:
 | `transfer-annotations` | `count` | `skipped` — the default `min_len` of 30 drops every promoter, operator, RBS, overhang and restriction site *before* the search. |
 | `optimize-protein` | `dna`, `cai` | `remaining_motifs`, `remaining_repeats`, `fixes`, `gc_window_*` — a constraint can be physically unreachable, so the response reports what was *achieved*. For a plant host also read `splice`: the `hazard_hosts` motifs are a FLOOR and the trained matrix catches donors they cannot. |
 | `design-guides` | guide list | `offtarget_searched_bp` — `0` means **no off-target claim was made**. Silence is not "clean". |
+| `plan-gateway` | `ok: true` | `sequence_simulation.available` — it is **always `false`**. The planner reports the reaction's STRUCTURE and emits no product DNA, because the product att sites are hybrids this build cannot size. `product.bp` is **absent** (you get the exact `bp_excluding_junctions`) and `frame.certified` is always `false`. An `ok: true` here means "this reaction is well formed", not "here is your plasmid". |
+| `export-region` | `protein` | `basis` — `cds_annotation` took strand / `codon_start` / exons / `transl_table` from a matching feature; `frame_1_forward` means **nothing matched the span and frame 1 was assumed**. `basis.trailing_partial_codon` counts bases dropped at the 3' end. Never infer the frame from the string. |
+| `design-infusion-primers` | primer pair | `vector_arm_5` / `vector_arm_3` — swapping the arms still assembles, with the insert **backwards**. Check the arms against your vector's ends, and run the returned `amplicon` through `simulate-infusion`. |
 | `bulk-import-folder`, `create-collection` | `n_imported` / `n_failed` | `notices` — the scan is the folder's TOP LEVEL only, never recursive, and `n_failed` counts FILES. `n_imported: 0, n_failed: 0` therefore does NOT mean the folder is empty; it can mean every record sits one level down. A `notices` entry names the subfolders and counts the files it would have taken (and `422` says so when nothing imported) — so read it before concluding a folder held nothing, and import each subfolder in turn. |
 | `read-consensus` vs `analyse-read-heterogeneity` | verdict | A Plasmidsaurus consensus is depth 1, so a heterogeneous population consenses to wild type and reads as a clean clonal culture. |
 
@@ -406,7 +410,7 @@ starts changes nothing — export it before you launch.
   Both need `{"confirm": true}` *and* a passing analysis. Never pass `confirm`
   unless the user asked for the run; walk the chain first (`ot2-compile` →
   `ot2-analyze` → `ot2-position-check` → `ot2-run`).
-- **Egress.** Eleven endpoints ship data off the machine and return `403`
+- **Egress.** Thirteen endpoints ship data off the machine and return `403`
   unless armed. **There are TWO independent settings — name the right one in
   the refusal you relay, or the user will toggle the wrong switch:**
 
@@ -474,7 +478,7 @@ Load as needed — detail, not prerequisites:
 - **`references/workflows.md`** — worked, verified end-to-end recipes: annotate a
   bare NCBI record, design and verify primers, restriction cloning, Golden Gate,
   codon optimization, read verification, notebook. Read the one matching the job.
-- **`references/endpoints.md`** — all 303 endpoints organised by what you're
+- **`references/endpoints.md`** — all 307 endpoints organised by what you're
   trying to do, with the per-cluster gotchas worth knowing before you call.
 
 SpliceCraft keeps its own reference docs in the project's source tree:

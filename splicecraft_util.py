@@ -988,6 +988,49 @@ def _span_len_wrapaware(start: int, end: int, total: int) -> int:
     return (total - start) + end if end < start else end - start
 
 
+def _wrap_spans_onto_circle(spans, total: int) -> "list[list[int]]":
+    """Express spans given in UNWRAPPED coordinates on a circle of `total`.
+
+    A span running past `total` is SPLIT into the piece before the wrap and
+    the piece after it, in that order — forward-traversal order, which is the
+    only thing distinguishing an origin crossing from an intron ([INV-221]).
+    Never sort the result.
+
+    This is the circular counterpart of biology's `_clip_spans`, and the
+    difference is not cosmetic: CLIPPING an origin-crossing exon list to
+    `[0, total)` deletes every exon past the wrap, and once `parts` collapses
+    to a single span `_feat_dict_set_spans` drops it altogether — so the
+    gene's own intron then reads as coding, because ABSENT is the contract
+    for "contiguous". Measured on a Gibson product whose spliced gene crossed
+    the product origin: a 2-exon gene with 45 bp of exon came back claiming
+    25 bp, its second exon truncated at the wrap. [INV-237]
+    """
+    out: "list[list[int]]" = []
+    total = int(total)
+    if total <= 0:
+        return out
+    for p in (spans or []):
+        try:
+            a, b = int(p[0]), int(p[1])
+        except (TypeError, ValueError, IndexError, KeyError):
+            continue
+        if b <= a:
+            continue
+        length = b - a
+        if length >= total:
+            # Laps the whole circle — one span says it, and anything else
+            # would be a second, disagreeing description.
+            out.append([0, total])
+            continue
+        a %= total
+        if a + length <= total:
+            out.append([a, a + length])
+        else:
+            out.append([a, total])
+            out.append([0, a + length - total])
+    return out
+
+
 def _feat_spans(feat, total: int, *, circular: "bool | None" = None):
     """`_feat_bounds` PLUS the exon spans — ``(start, end, strand, parts)``.
 

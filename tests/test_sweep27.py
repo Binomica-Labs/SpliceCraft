@@ -897,7 +897,26 @@ class TestMirrorWriteHelper:
         writes that forget the helper get caught here.
 
         Uses the AST so comment text mentioning the function (e.g.
-        in a sweep-history docstring) doesn't false-positive."""
+        in a sweep-history docstring) doesn't false-positive.
+
+        THIS SCANNER WAS DEAD FROM PHASE D UNTIL 2026-12-06 and that is
+        why `[INV-237]`'s primer-loss bug survived 30+ sweeps. Two
+        holes, both from the modularization:
+
+          * It matched only `_safe_save_json(_PRIMERS_FILE, …)` — a
+            bare `ast.Name`. Phase D moved the path constants into
+            `_state`, so every real call site reads
+            `_safe_save_json(_state._PRIMERS_FILE, …)`, an
+            `ast.Attribute`. Measured on 2026-12-06: the matcher found
+            **0 of 9** call sites, so the allowlist was decorative and
+            the assertion could not fail.
+          * It read only `sc.__file__`, so the canonical writers that
+            Phase D moved into `splicecraft_dataaccess` were outside
+            the scan entirely.
+
+        Hence `candidates` below: a guard that silently matches nothing
+        passes forever, so this one asserts it still sees the call
+        sites it exists to police."""
         import ast as _ast
         mirror_files = {
             "_PARTS_BIN_FILE",
@@ -915,6 +934,12 @@ class TestMirrorWriteHelper:
         # CONFIRM it's an in-place edit (not a cross-mirror swap)
         # before adding it here. Cross-mirror swap = use
         # `_safe_save_json_mirror`.
+        # An in-place worker on this list must ALSO carry the write
+        # into the collection that owns the file, or the next launch
+        # restore erases it. `_dom_primers_save_to_disk` and
+        # `_primer_status_save_to_disk` were listed here and did NOT
+        # (20 primers destroyed on relaunch, `[INV-237]`); they now go
+        # through `_save_primers` and are deliberately NOT re-added.
         allowlist_defs = {
             # Canonical writers (the data IS the source-of-truth).
             "_save_library",
@@ -923,30 +948,37 @@ class TestMirrorWriteHelper:
             "_save_experiments",
             # The mirror helper itself.
             "_safe_save_json_mirror",
-            # In-place save workers: add/delete/rename/status flip
-            # against the LIVE mirror, not a swap. They've been
-            # audited against the catastrophic-shrink pattern.
-            "_add_save_to_disk",
+            # In-place workers against the LIVE mirror, not a swap,
+            # each audited against the catastrophic-shrink pattern AND
+            # confirmed to mirror into its owning collection.
+            "_write_library_then_defer_mirror",
             "_delete_save_to_disk",
-            "_dom_primers_save_to_disk",
             "_trad_save_to_disk",
-            "_primer_status_save_to_disk",
             "_rename_save_to_disk",
             # `PartsBinModal._delete` removes one part from the
             # active bin's mirror — in-place delete, not a swap.
             "_delete",
         }
 
-        src = Path(sc.__file__).read_text()
-        tree = _ast.parse(src)
-
-        # Walk every def, find `_safe_save_json(<FIRST_ARG>, ...)`
-        # calls whose first positional arg is a mirror file Name.
+        # Walk every def in the hub AND every sibling, and find
+        # `_safe_save_json(<FIRST_ARG>, ...)` calls whose first
+        # positional arg names a mirror file — either as a bare
+        # `_PRIMERS_FILE` (pre-Phase-D form) or as `_state._PRIMERS_FILE`
+        # (the form every real call site uses today).
         violations: list[str] = []
+        candidates = 0
+
+        def _mirror_target(arg):
+            if isinstance(arg, _ast.Name) and arg.id in mirror_files:
+                return arg.id
+            if isinstance(arg, _ast.Attribute) and arg.attr in mirror_files:
+                return arg.attr
+            return None
 
         class _Visitor(_ast.NodeVisitor):
-            def __init__(self):
+            def __init__(self, where: str):
                 self._enclosing: list[str] = []
+                self._where = where
 
             def visit_FunctionDef(self, node):
                 self._enclosing.append(node.name)
@@ -956,28 +988,45 @@ class TestMirrorWriteHelper:
             visit_AsyncFunctionDef = visit_FunctionDef  # type: ignore[assignment]
 
             def visit_Call(self, node):
+                nonlocal candidates
                 fn = node.func
+                target = _mirror_target(node.args[0]) if node.args else None
                 if (isinstance(fn, _ast.Name)
                         and fn.id == "_safe_save_json"
-                        and node.args
-                        and isinstance(node.args[0], _ast.Name)
-                        and node.args[0].id in mirror_files):
+                        and target is not None):
+                    candidates += 1
                     enclosing = (self._enclosing[-1]
                                  if self._enclosing else "<module>")
                     if enclosing not in allowlist_defs:
                         violations.append(
-                            f"line {node.lineno}: bare "
-                            f"_safe_save_json({node.args[0].id}, ...) "
-                            f"in def {enclosing!r} — use "
-                            f"_safe_save_json_mirror for cross-mirror "
-                            f"writes (INV-83)"
+                            f"{self._where}:{node.lineno}: bare "
+                            f"_safe_save_json({target}, ...) "
+                            f"in def {enclosing!r} — route it through the "
+                            f"canonical `_save_*` (which mirrors into the "
+                            f"owning collection) or, for a cross-mirror "
+                            f"swap, `_safe_save_json_mirror` (INV-83, "
+                            f"INV-237)"
                         )
                 self.generic_visit(node)
 
-        _Visitor().visit(tree)
+        root = Path(sc.__file__).parent
+        scanned = sorted(root.glob("splicecraft*.py"))
+        assert len(scanned) > 30, f"only scanned {len(scanned)} modules"
+        for mod in scanned:
+            _Visitor(mod.name).visit(_ast.parse(mod.read_text()))
+
         assert not violations, (
             "Bare mirror writes found (INV-83 violation):\n  - "
             + "\n  - ".join(violations)
+        )
+        # The guard must still SEE the call sites it polices. It matched
+        # 0 of 9 for months (see the docstring); a scanner that matches
+        # nothing is indistinguishable from a clean tree.
+        assert candidates >= 9, (
+            f"mirror-write scanner matched only {candidates} call site(s) — "
+            f"it has stopped seeing the writes it exists to police. Did the "
+            f"path constants or the helper get renamed? Fix the matcher, do "
+            f"NOT lower this number."
         )
 
 

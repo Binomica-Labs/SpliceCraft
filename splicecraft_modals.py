@@ -3194,11 +3194,30 @@ class AnnotationTransferModal(_OneShotDismissScreen, ModalScreen):
     skipped exact-coord duplicates, so re-running on an already-
     annotated target is a no-op for visible duplicates).
 
+    Rows are also individually selectable (issue #35, reported by
+    ukleiner: "it is not clear how to pick some of the annotation to
+    add" — it wasn't, because you couldn't). Space, or the Select
+    button, toggles the cursor row's ✓; "Apply ticked" then applies
+    only those. The gap this closes is real: matching is by sequence,
+    so a shipped preset catalogue will offer a correct-but-unwanted
+    call (an `ori` inside a larger backbone feature the user already
+    annotates their own way), and the only answers used to be "take
+    all of it" and "take none of it". Same tick idiom as
+    `FeaturePresetsModal` / `MultiAlignPickerModal`.
+
+    "Apply all" is deliberately NOT "apply ticked when something is
+    ticked": a bulk annotation is one undo, all-or-nothing
+    ([[feedback_bulk_destructive_one_undo]]), so the button that says
+    *all* must mean all whatever the ticks say. Nothing ticked leaves
+    "Apply ticked" disabled rather than silently meaning "all".
+
     Dismiss payload:
       None       — cancelled
-      list[dict] — the transfers the user accepted (same shape the
-                   modal received). Caller turns them into SeqFeatures
-                   and `_apply_record`s the result.
+      list[dict] — the transfers the user accepted, in the modal's own
+                   row order (same dict shape the modal received).
+                   Caller turns them into SeqFeatures and
+                   `_apply_record`s the result, so one Ctrl+Z reverses
+                   the whole batch either way.
     """
 
     # Sweep #26: Apply-all triggers `_apply_record` (canvas mutation
@@ -3208,6 +3227,7 @@ class AnnotationTransferModal(_OneShotDismissScreen, ModalScreen):
 
     BINDINGS = [
         Binding("escape", "cancel",         "Cancel"),
+        Binding("space",  "toggle_selection", "Select"),
         Binding("tab",    "app.focus_next", "Next",   show=False),
     ]
 
@@ -3217,6 +3237,10 @@ class AnnotationTransferModal(_OneShotDismissScreen, ModalScreen):
         self._source_label = source_label
         self._target_label = target_label
         self._transfers    = list(transfers)
+        # Row indices ticked for a partial apply. Keyed by position in
+        # `_transfers`, which never changes here (no filter, no sort),
+        # so a tick can't go stale onto a different feature.
+        self._selected: "set[int]" = set()
 
     def compose(self) -> ComposeResult:
         with Vertical(id="annot-box"):
@@ -3232,7 +3256,16 @@ class AnnotationTransferModal(_OneShotDismissScreen, ModalScreen):
             )
             yield DataTable(id="annot-table", cursor_type="row",
                             zebra_stripes=True)
+            yield Static("", id="annot-count")
             with Horizontal(id="annot-btns"):
+                yield Button("Select", id="btn-annot-toggle",
+                             disabled=not self._transfers)
+                yield Button("All", id="btn-annot-all",
+                             disabled=not self._transfers)
+                yield Button("None", id="btn-annot-none",
+                             disabled=not self._transfers)
+                yield Button("Apply ticked", id="btn-annot-apply-sel",
+                             variant="success", disabled=True)
                 yield Button("Apply all", id="btn-annot-apply",
                              variant="primary",
                              disabled=not self._transfers)
@@ -3243,9 +3276,22 @@ class AnnotationTransferModal(_OneShotDismissScreen, ModalScreen):
             t = self.query_one("#annot-table", DataTable)
         except NoMatches:
             return
-        t.add_columns("Label", "Type", "Target start",
+        t.add_columns("✓", "Label", "Type", "Target start",
                       "Target end", "Strand", "Length (bp)")
-        for tr in self._transfers:
+        self._repopulate()
+
+    def _repopulate(self) -> None:
+        """Redraw the tick column and the counter in place.
+
+        The row cursor is restored afterwards so Space-Space-Space walks
+        the list — same reason `FeaturePresetsModal` does it."""
+        try:
+            t = self.query_one("#annot-table", DataTable)
+        except NoMatches:
+            return
+        row = t.cursor_row
+        t.clear()
+        for i, tr in enumerate(self._transfers):
             # Display is GenBank-style 1-based inclusive. Internal
             # coords are 0-based half-open: start += 1, end stays
             # (exclusive end == inclusive end numerically). Wrap
@@ -3256,6 +3302,7 @@ class AnnotationTransferModal(_OneShotDismissScreen, ModalScreen):
             end_disp   = (f"{tr['target_end']:,} (wrap)"
                           if wrap else f"{tr['target_end']:,}")
             t.add_row(
+                "✓" if i in self._selected else " ",
                 Text(tr["label"], no_wrap=True, overflow="ellipsis"),
                 tr["type"],
                 start_disp,
@@ -3263,6 +3310,73 @@ class AnnotationTransferModal(_OneShotDismissScreen, ModalScreen):
                 "+" if tr["target_strand"] == 1 else "-",
                 f"{tr['length']:,}",
             )
+        try:
+            if row is not None and 0 <= row < t.row_count:
+                t.move_cursor(row=row)
+        except Exception:
+            _log.exception("AnnotationTransferModal: cursor restore failed")
+        n = len(self._selected)
+        try:
+            self.query_one("#annot-count", Static).update(
+                f"[dim]{n} of {len(self._transfers)} ticked — "
+                f"Space toggles the row under the cursor[/]"
+                if self._transfers else ""
+            )
+        except NoMatches:
+            pass
+        try:
+            self.query_one("#btn-annot-apply-sel", Button).disabled = (n == 0)
+            self.query_one("#btn-annot-apply-sel", Button).label = (
+                f"Apply ticked ({n})" if n else "Apply ticked")
+        except NoMatches:
+            pass
+
+    # ── selection ───────────────────────────────────────────────────────
+
+    def action_toggle_selection(self) -> None:
+        """Flip the cursor row's tick. Named distinctly from Textual's
+        base ``DOMNode.action_toggle(attribute_name)``, which takes an
+        argument — see `FeaturePresetsModal.action_toggle_selection`."""
+        try:
+            t = self.query_one("#annot-table", DataTable)
+        except NoMatches:
+            return
+        row = t.cursor_row
+        if row is None or not (0 <= row < len(self._transfers)):
+            return
+        if row in self._selected:
+            self._selected.discard(row)
+        else:
+            self._selected.add(row)
+        self._repopulate()
+
+    @on(Button.Pressed, "#btn-annot-toggle")
+    def _toggle_btn(self, _) -> None:
+        self.action_toggle_selection()
+
+    @on(Button.Pressed, "#btn-annot-all")
+    def _select_all(self, _) -> None:
+        self._selected = set(range(len(self._transfers)))
+        self._repopulate()
+
+    @on(Button.Pressed, "#btn-annot-none")
+    def _select_none(self, _) -> None:
+        self._selected.clear()
+        self._repopulate()
+
+    # ── apply / cancel ──────────────────────────────────────────────────
+
+    @on(Button.Pressed, "#btn-annot-apply-sel")
+    def _apply_selected(self, _) -> None:
+        chosen = [tr for i, tr in enumerate(self._transfers)
+                  if i in self._selected]
+        if not chosen:
+            # Never silently fall back to "all" — the button that means
+            # all says so.
+            self.app.notify("Nothing ticked. Space ticks the row under "
+                            "the cursor.", severity="information")
+            return
+        self.dismiss(chosen)
 
     @on(Button.Pressed, "#btn-annot-apply")
     def _apply(self, _) -> None:

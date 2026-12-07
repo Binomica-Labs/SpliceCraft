@@ -43,13 +43,13 @@ from io import StringIO as StringIO
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-__version__ = "1.3.20"
+__version__ = "1.3.21"
 
 # Release date of `__version__`, stamped by release.py alongside the version
 # bump (ISO `YYYY-MM-DD`). Used for the publication year in `--citation` /
 # CITATION.cff — the CURRENT year would be wrong for anyone citing an older
 # install, so the year travels with the build rather than the clock.
-_RELEASE_DATE = "2026-11-27"
+_RELEASE_DATE = "2026-12-07"
 
 # `_RUNTIME_PLATFORM` (the once-at-import platform string, INV-36) lives in
 # splicecraft_util (L0) so the hub + the backup sibling share one cached value;
@@ -4820,7 +4820,40 @@ def _flush_library_into_active_collection(what: str = "switch") -> None:
         name = _get_active_collection_name()
         cache = _state._library_cache
         if cache is None:
-            return
+            # COLD is not EMPTY. `plasmid_library.json` still holds the
+            # authoritative live content, and the restore paths bust this
+            # cache through `_MASTER_DELETE_CACHE_ATTRS`
+            # (`_bust_all_data_caches`, `_restore_backup_locked`,
+            # `RestoreFromBackupModal`, the two `recover-*-from-dna`
+            # endpoints) — so returning here skipped the orphan rescue below
+            # and let the switch overwrite plasmids no collection held.
+            # Measured: restore a `collections.json` backup that lacks the
+            # ACTIVE collection, then switch, and three plasmids existed
+            # nowhere afterwards. A grep for the literal `_library_cache =
+            # None` misses the registry-driven path, which is why this was
+            # first judged startup-only. [INV-237]
+            try:
+                cache = _load_library()
+            except BaseException as exc:
+                # Can't read the live library ⇒ can't tell whether it holds
+                # the only copy of anything, so refuse rather than let the
+                # switch overwrite it. Raised as RuntimeError because that is
+                # this function's documented contract and what carries the
+                # "your work is still there" wording to the user; every
+                # caller catches (OSError, RuntimeError, ValueError), so a
+                # bare OSError was caught too but surfaced as "disk full"
+                # with none of the reassurance.
+                raise RuntimeError(
+                    f"your plasmid library could not be read, so the {what} "
+                    f"was cancelled rather than risk overwriting it "
+                    f"({exc})") from exc
+            if not cache:
+                # Nothing on disk either: nothing to rescue, nothing to push.
+                # Returning here is also what stops an empty live file from
+                # being flushed over a collection that holds plasmids — a
+                # cold read must never be mistaken for "the user deleted
+                # everything".
+                return
         target = None
         if name:
             for c in _iter_collections_readonly():
@@ -5400,6 +5433,7 @@ from splicecraft_util import (  # noqa: E402
     _feature_location_spans as _feature_location_spans,
     _feature_location_for_dict as _feature_location_for_dict,
     _span_len_wrapaware as _span_len_wrapaware,
+    _wrap_spans_onto_circle as _wrap_spans_onto_circle,
     _feature_traversal as _feature_traversal,
     _traversal_bounds as _traversal_bounds,
     _phred_in_alignment_frame as _phred_in_alignment_frame,
@@ -6932,6 +6966,9 @@ from splicecraft_primer import (  # noqa: E402
     _rederive_primer_binding as _rederive_primer_binding,
     _locate_mismatched_primer as _locate_mismatched_primer,
     _primer_binding_for_map as _primer_binding_for_map,
+    _PRIMER_STRAND_UNKNOWN as _PRIMER_STRAND_UNKNOWN,
+    _coerce_primer_strand as _coerce_primer_strand,
+    _primer_binding_with_strand as _primer_binding_with_strand,
     _PRIMER_CHECK_SEED_LEN as _PRIMER_CHECK_SEED_LEN,
     _PRIMER_CHECK_MAX_SITES as _PRIMER_CHECK_MAX_SITES,
     _PRIMER_CHECK_MIN_LEN as _PRIMER_CHECK_MIN_LEN,
@@ -9903,13 +9940,22 @@ def _selection_protein(record, start: int, end: int, *,
             table = _q("transl_table", 1)
             aa = _translate_cds(full, int(fs), int(fe), int(strand or 1),
                                 exons, codon_start, table)
+            # MEASURED, not assumed to be 0. Audit 2026-12-06: this branch
+            # hardcoded 0, so a partial CDS annotation whose length is not a
+            # multiple of three reported "no bases dropped" while
+            # `_translate_cds` dropped one or two — the single field that
+            # exists to make an incomplete last codon visible was the one
+            # field that could not say so.
+            coding_bp = (sum(max(0, int(b) - int(a)) for a, b in exons)
+                         if exons else _feat_len(int(fs), int(fe), total))
+            coding_bp = max(0, coding_bp - (max(1, codon_start) - 1))
             return aa, {
                 "source":                 "cds_annotation",
                 "strand":                 int(strand or 1),
                 "codon_start":            codon_start,
                 "transl_table":           table,
                 "exons":                  len(exons) if exons else 1,
-                "trailing_partial_codon": 0,
+                "trailing_partial_codon": coding_bp % 3,
                 "note":                   ("translated through the CDS "
                                            "annotation (strand, codon_start, "
                                            "exons and table from the feature)"),
@@ -10029,9 +10075,33 @@ def _selection_subrecord(record, start: int, end: int, *, name: str):
             continue
         nf = SeqFeature(loc, type=str(getattr(feat, "type", "misc_feature")))
         try:
-            nf.qualifiers = dict(getattr(feat, "qualifiers", None) or {})
+            src_q = dict(getattr(feat, "qualifiers", None) or {})
         except (TypeError, ValueError):
-            nf.qualifiers = {}
+            src_q = {}
+        # Copy the VALUES too. Biopython qualifier values are lists, so a
+        # bare `dict()` hands the exported record the same list objects the
+        # live record holds and an edit to one is an edit to both.
+        quals = {k: (list(v) if isinstance(v, (list, tuple)) else v)
+                 for k, v in src_q.items()}
+        orig_bp = sum(max(0, int(b) - int(a)) for a, b in spans)
+        kept_bp = sum(k[1] - k[0] for k in kept)
+        if kept_bp < orig_bp:
+            # The feature lost bases to the region boundary. `/translation`
+            # is then a protein for DNA that is not in this file, and
+            # `/codon_start` counts from a 5' end that was clipped off — so
+            # both are dropped and the clipping is stated instead of implied.
+            # Audit 2026-12-06: they were carried over verbatim, so exporting
+            # half a CDS produced a record whose annotation claimed the
+            # full-length product.
+            for dead in ("translation", "codon_start"):
+                quals.pop(dead, None)
+            prev = quals.get("note")
+            prev = (list(prev) if isinstance(prev, (list, tuple))
+                    else ([str(prev)] if prev else []))
+            quals["note"] = prev + [
+                f"partial feature: {kept_bp} of {orig_bp} bp fall inside the "
+                f"exported region"]
+        nf.qualifiers = quals
         out.append(nf)
     rec.features = out
     return rec
@@ -10904,6 +10974,7 @@ from splicecraft_cloning import (  # noqa: E402
     _simulate_gibson_assembly as _simulate_gibson_assembly,
     _gibson_record_from_result as _gibson_record_from_result,
     # In-Fusion (homology-directed) cloning — issue #18
+    _GIBSON_ASSEMBLY_MIN_FLOOR as _GIBSON_ASSEMBLY_MIN_FLOOR,
     _INFUSION_HOMOLOGY_BP as _INFUSION_HOMOLOGY_BP,
     _INFUSION_MIN_HOMOLOGY_BP as _INFUSION_MIN_HOMOLOGY_BP,
     _design_infusion_primers as _design_infusion_primers,
@@ -28747,7 +28818,10 @@ class HelpModal(_OneShotDismissScreen, ModalScreen):
             # wrap in VerticalScroll so the rendered tables stay inside
             # the modal box on small terminals.
             with VerticalScroll(id="help-body-scroll"):
-                yield _Markdown(_HELP_BODY_MD, id="help-body")
+                # The macOS Option note is appended, never interpolated —
+                # see `_HELP_MACOS_ALT_MD`. On every other platform the
+                # body is byte-for-byte what it always was.
+                yield _Markdown(_help_body_for_platform(), id="help-body")
             yield Static(
                 "Press Esc, ?, or q to close.  Drag-select any cell "
                 "to copy.",
@@ -28776,8 +28850,9 @@ class HelpModal(_OneShotDismissScreen, ModalScreen):
 # Markdown table format is selectable: users can drag a row to copy
 # the key combo.
 _HELP_BODY_MD = """\
-*Shortcuts grouped by task, basic → advanced. Every key shown works on every
-terminal.*
+*Shortcuts grouped by task, basic → advanced. The keymap is chosen to avoid
+terminal collisions — but whether a key **arrives** is up to your terminal. If
+an `Alt+…` binding does nothing, see **Diagnostics & help** at the bottom.*
 
 ## Getting around
 
@@ -28876,7 +28951,7 @@ Click a CDS bar (or its amino-acid letters) and `Ctrl+C` copies the **protein** 
 | `Alt+Shift+F` | Add a feature from the current selection |
 | `Alt+Shift+C` | Capture the current selection into the feature library |
 | `Enter` (on a feature) | Open the feature editor (read-only; press **Edit** to modify) |
-| `Delete` | Delete the selected feature — or, with no feature selected, open the edit dialog set to **Delete** the base(s) at the cursor / selection (a modal confirm, not an instant delete) |
+| `Delete` | **Remove an annotation without touching the DNA** — select the feature first (click it on the map, or move the cursor onto its row in the **Features** sidebar), then `Delete`: the annotation goes, the bases stay, `Ctrl+Z` restores it. With **no** feature selected, opens the edit dialog set to **Delete** the base(s) at the cursor / selection (a modal confirm, not an instant delete), so DNA is never removed while you are aiming at a label |
 | `Ctrl+Z` · `Ctrl+Y` | Undo · redo |
 
 ## Cloning & analysis tools
@@ -28919,11 +28994,68 @@ Open from the menu bar with the mouse — or jump straight to most with `Alt`+le
 |---|---|
 | `?` | This help |
 | `Alt+D` · `Ctrl+U` · `F9` | Capture a UI snapshot — open elements + mouse position + log tail — for a bug report. Saved to `ui_snapshots/` and copied to the clipboard. |
-| `Alt+M` | Toggle click-debug — each click echoes its modifier state in a toast (diagnoses terminals that swallow Shift+click) |
+| `Alt+M` | Toggle key/click-debug — every keystroke and click echoes the modifier set that actually **arrived**, which is how you tell a dead binding from a dead key. Diagnoses both swallowed `Shift+click` and `Alt+…` that never reaches the app |
 | `Alt+Shift+D` | Toggle the sequence-panel debug row, then: `H` copies hover info · `D` dumps the rendered chunk |
+
+### When an `Alt+…` key does nothing
+
+Your terminal is keeping it. Two routes, and the first is the reliable one:
+
+1. **Configure the terminal to send Alt** (see the note below if you are on
+   macOS). This is the fix — every `Alt+…` binding then works normally.
+2. **`Esc` then the key** reaches the same binding, because a terminal that
+   sends `Alt+X` as `Esc`+`X` is exactly what the app decodes. Typing it by
+   hand works too, but the second key has to land within **100 ms** or the
+   `Esc` is read on its own — that is a deliberate keystroke, not a pause.
+   Raise the window with `ESCDELAY` (milliseconds) if you want it relaxed:
+   `ESCDELAY=400 splicecraft`.
 
 **Citing SpliceCraft** — run `splicecraft --citation` in a shell for an APA reference and a BibTeX entry pinned to the version you're running. Every release is archived on Zenodo with its own DOI.
 """
+
+
+# Appended to `_HELP_BODY_MD` at compose time rather than interpolated into
+# it, so the body stays ONE constant that a binding change touches in one
+# place (issue #32's implementation note, and the reason the body is a
+# constant at all).
+#
+# macOS only, because this is the one platform where the default costs the
+# user a third of the keymap: Option composes characters (Option+L types ¬)
+# instead of being sent as Meta, so unless it is reconfigured none of the
+# `Alt+…` bindings arrive. Ghostty decides by keyboard layout when the key is
+# unset, which is why a UK-layout Mac can differ from a US one on the same
+# terminal build.
+_HELP_MACOS_ALT_MD = """\
+
+### macOS — Option is not Alt by default
+
+If `Alt+…` does nothing, your terminal is using Option to type special
+characters. Press `Alt+M` (or `Esc` `M`) to see what actually arrives. To fix
+it, pick your terminal:
+
+| Terminal | Setting |
+|---|---|
+| Terminal.app | Settings ▸ Profiles ▸ Keyboard ▸ **Use Option as Meta key** |
+| iTerm2 | Profiles ▸ Keys ▸ Left Option ▸ **Esc+** |
+| Ghostty | `macos-option-as-alt = right` in `~/.config/ghostty/config` |
+
+Setting Ghostty to `left` or `right` dedicates **one** Option key to Alt and
+leaves the other composing characters; with the key unset Ghostty decides by
+keyboard layout, so `ghostty +show-config | grep option-as-alt` is worth a
+look before assuming. The keystroke itself never changes — `Alt+K` is still
+`Alt+K`; only whether the terminal hands it over does.
+"""
+
+
+def _help_body_for_platform(platform: "str | None" = None) -> str:
+    """`_HELP_BODY_MD`, plus the macOS Option note when that is the platform.
+
+    Takes `platform` so the behaviour is testable without monkeypatching
+    `sys.platform` out from under the rest of the app — issue #32."""
+    plat = sys.platform if platform is None else platform
+    if plat == "darwin":
+        return _HELP_BODY_MD + _HELP_MACOS_ALT_MD
+    return _HELP_BODY_MD
 
 
 # ── What's New modal ──────────────────────────────────────────────────────────
@@ -33541,7 +33673,11 @@ class FastaExportModal(ModalScreen):
             yield Static(" Export as FASTA ", id="fasta-export-title")
             bp = len(self._sequence or "")
             sub = self._subtitle or f"[{self._name}]  {bp} bp"
-            yield Label(sub)
+            # markup=False: every caller wraps a FEATURE NAME in literal
+            # square brackets here, so a feature called `/b` raised
+            # MarkupError on mount and one called `red` silently vanished
+            # (audit 2026-12-06). No caller passes intentional markup.
+            yield Label(sub, markup=False)
             yield Static(
                 f"Save in: [b]{self._selected_dir}[/b]",
                 id="fasta-export-dir", markup=True,
@@ -37458,7 +37594,20 @@ def _babs_list_endpoints(args) -> dict:
                  for n, (_fn, w) in sorted(_AGENT_HANDLERS.items())]
         out_all: dict = {
             "total": len(names),
-            "endpoints": ", ".join(names),
+            # SPACE-separated, not ", ". An endpoint name never contains a
+            # space, so the separator carries no information and `", "` spent
+            # two bytes per name — 612 of them across the catalogue, which is
+            # what finally pushed the complete listing 26 chars past the
+            # result budget at 307 endpoints (2026-12-06). Completeness here
+            # is not negotiable: a catalogue cut to its first fifth is how a
+            # small model loses the turn, which is the whole point of
+            # `_babs_tool_result_text` and of the comment on
+            # `_BABS_TOOL_RESULT_MAX_CHARS`. NOTE for whoever adds the next
+            # batch of endpoints: at ~20 chars a name this listing has room
+            # for roughly 290 names inside the budget, so the next time it
+            # overflows the answer is NOT to truncate it — either shorten the
+            # prose fields below or raise the budget deliberately.
+            "endpoints": " ".join(names),
             "legend": "* = changes data (may need the user's approval)",
             "next": ("pass filter='<keyword>' to see what matching endpoints do, "
                      "then splicecraft_describe_endpoint(name) for one "
@@ -45227,7 +45376,8 @@ def _attach_named_primers_to_record(rec, primers) -> int:
     not just the two outermost flanks: the flank pair AND the internal
     SOE / mutagenic cure primers that introduced each domestication edit.
 
-    ``primers`` is a list of dicts: ``{seq|sequence, strand (+1 fwd / -1 rev),
+    ``primers`` is a list of dicts: ``{seq|sequence, strand (+1 fwd / -1 rev,
+    or absent / None when the orientation is unknown and should be measured),
     label|name, tm}``. Each primer's binding is RE-DERIVED from the record's
     own sequence (`_rederive_primer_binding`); one that doesn't bind (< the
     `_PRIMER_REBIND_MIN` 3' anchor) is SKIPPED rather than drawn at a guessed
@@ -45267,26 +45417,27 @@ def _attach_named_primers_to_record(rec, primers) -> int:
         p = _normalize_primer_seq(pr.get("seq") or pr.get("sequence") or "")
         if not p or p in existing:
             continue
-        try:
-            strand = int(pr.get("strand", 1))
-        except (TypeError, ValueError):
-            strand = 1
-        if strand not in (-1, 1):
-            strand = 1
         label = str(pr.get("label") or pr.get("name") or "primer")
         tm = pr.get("tm")
         # Exact 3' stretch first, then a strict full-footprint match for a
         # primer with designed mismatches (an SOE / operon cure primer) —
         # see `_primer_binding_for_map`.
-        binding = _primer_binding_for_map(
-            p, strand, seq, total, circular=is_circular,
+        #
+        # An ABSENT / None strand means the orientation is unknown, not
+        # forward: every in-tree caller designed its own primers and passes
+        # +1 / -1 (so their placement is bit-identical), but a caller that
+        # hands over an imported oligo now has it measured against this
+        # record in both roles instead of refused for facing the other way
+        # (issue #34, the same assumption `_add_selected_to_map` carried).
+        binding = _primer_binding_with_strand(
+            p, pr.get("strand"), seq, total, circular=is_circular,
         )
         if binding is None:
             _log.info(
                 "clone_primers: %s doesn't bind the clone — skipped", label,
             )
             continue
-        s, e = binding
+        s, e, strand = binding
         # `_feature_location` returns None for the degenerate `e == s` case
         # (would span the whole plasmid) and orders a minus-strand wrap's
         # halves 5'→3' so the export reads back as the right primer.
@@ -86150,11 +86301,25 @@ class DomesticatorModal(ModalScreen):
         """Worker: persist newly designed domestication primers
         off-thread. The cache already reflects the post-save state
         from the UI thread.
+
+        Goes through `_save_primers`, NOT a bare `_safe_save_json`
+        against `_PRIMERS_FILE`. `primers.json` is the live MIRROR of
+        the active primer collection, and the launch restore
+        (`_restore_primers_from_active_primer_collection`) rewrites it
+        FROM that collection — so a write that reaches only the live
+        file is erased by the next relaunch. Measured before the fix:
+        20 designed primers saved, the toast said "Saved 20 primer(s)
+        to 'Main'", and the collection never received one of them, so
+        the relaunch restored 2 and destroyed all 20. The mirror-dirty
+        flag could not help: nothing FAILED, the mirror write was
+        simply never attempted. `_save_primers` writes the live file,
+        mirrors into the active collection, and marks the mirror dirty
+        if the mirror leg fails (which makes the restore refuse). The
+        second write is the price of durability and it is off-thread,
+        which is the whole point of this worker.
         """
         try:
-            _safe_save_json(
-                _state._PRIMERS_FILE, deduped, "Primer library",
-            )
+            _save_primers(deduped)
         except (OSError, RuntimeError) as exc:
             _log.exception("Domesticator primer save: disk write failed")
             self.app.call_from_thread(
@@ -90707,8 +90872,14 @@ class GibsonAssemblyPane(Vertical):
             v = int(raw)
         except (NoMatches, ValueError):
             return _GIBSON_MIN_OVERLAP_BP
-        if v < 1:
-            return 1
+        # Floor at `_GIBSON_ASSEMBLY_MIN_FLOOR`, the same bound the agent
+        # endpoint has enforced since the 2026-05-27 audit. This clamped to
+        # 1 until the 2026-11-27 audit, so typing `1` here produced the very
+        # junk assembly that audit refused on the other door: four fragments
+        # that merely all end in `A` and start with `A` came back
+        # `success: True` with four 1 bp overlaps.
+        if v < _GIBSON_ASSEMBLY_MIN_FLOOR:
+            return _GIBSON_ASSEMBLY_MIN_FLOOR
         if v > _GIBSON_MAX_OVERLAP_BP:
             return _GIBSON_MAX_OVERLAP_BP
         return v
@@ -99521,11 +99692,19 @@ class PrimerDesignScreen(_OneShotDismissScreen, Screen):
         only writes the deduped list to disk. Exclusive group: rapid
         Shift+S keypresses cancel earlier writes (the cache is
         cumulative so the latest worker captures all status changes).
+
+        Through `_save_primers` for the reason spelled out on
+        `DomesticatorModal._dom_primers_save_to_disk`: `primers.json`
+        is a mirror of the active primer collection, so a bare write
+        to it survives only until the next launch. Measured before the
+        fix: every status flip reverted on relaunch. `_save_primers`
+        also serialises these writes under `_cache_lock`, which is
+        strictly safer here than the bare write it replaces — two
+        `exclusive=True` thread workers cannot be interrupted
+        mid-write, so they really could interleave.
         """
         try:
-            _safe_save_json(
-                _state._PRIMERS_FILE, deduped, "Primer library",
-            )
+            _save_primers(deduped)
         except (OSError, RuntimeError) as exc:
             _log.exception("Primer status cycle: disk save failed")
             self.app.call_from_thread(
@@ -100559,7 +100738,13 @@ class PrimerDesignScreen(_OneShotDismissScreen, Screen):
             p = primers[idx]
             p_start = p.get("pos_start", 0)
             p_end   = p.get("pos_end", 0)
-            strand  = p.get("strand", 1)
+            # NOT `.get("strand", 1)`: an imported primer stores `None` here
+            # and a missing key means the same thing, and reading either as
+            # "forward" refuses every reverse oligo in the collection
+            # (issue #34). `_primer_binding_with_strand` resolves an unknown
+            # orientation by measuring both roles against this template.
+            strand_raw = p.get("strand")
+            strand  = _coerce_primer_strand(strand_raw) or 1
             name    = p.get("name", "primer")
             full_seq = str(p.get("sequence") or "")
             # Safety net (2026-05-30): re-derive the binding straight from
@@ -100595,8 +100780,8 @@ class PrimerDesignScreen(_OneShotDismissScreen, Screen):
                     _hint = int(p_start)
                 except (TypeError, ValueError):
                     _hint = -1
-                rb = _primer_binding_for_map(
-                    full_seq, int(strand or 1), str(new_rec.seq),
+                rb = _primer_binding_with_strand(
+                    full_seq, strand_raw, str(new_rec.seq),
                     total, hint_start=_hint, circular=is_circ,
                 )
                 if rb is None:
@@ -100607,7 +100792,10 @@ class PrimerDesignScreen(_OneShotDismissScreen, Screen):
                     )
                     unbound.append(name)
                     continue
-                p_start, p_end = rb
+                # The RESOLVED orientation, not the stored one: an imported
+                # primer has none, and drawing it without one is an
+                # arrowless bar for a molecule that has a 3' end.
+                p_start, p_end, strand = rb
             if p_end == p_start:
                 continue
             # Wrap primer: pos_end < pos_start means the binding region
@@ -100667,12 +100855,20 @@ class PrimerDesignScreen(_OneShotDismissScreen, Screen):
         # Say which primers didn't bind, by name. Skipping them silently
         # would trade one wrong answer for another: the user selected them
         # and would otherwise be left believing they were drawn.
+        #
+        # Both orientations have been tried for any primer whose stored
+        # strand is unknown (issue #34), so the refusal now means "this
+        # oligo anneals nowhere on this molecule" rather than "not in the
+        # direction I assumed". Name the tab that can show WHY — Primer
+        # Check lists partial sites with their identity %, and it is a tab
+        # on this same screen, so the next step is one keystroke away.
         if unbound:
             self.app.notify(
                 f"{len(unbound)} primer{'s' if len(unbound) != 1 else ''} "
                 f"do{'' if len(unbound) != 1 else 'es'} not bind this plasmid "
                 f"and {'were' if len(unbound) != 1 else 'was'} not added: "
-                f"{', '.join(unbound)}",
+                f"{', '.join(unbound)}"
+                "  ·  the Primer Check tab lists partial sites with identity %",
                 severity="warning",
             )
 
@@ -108591,10 +108787,58 @@ def _h_plan_gateway(app, payload):
             except (ValueError, TypeError, KeyError) as exc:
                 return ({"error": f"molecules[{i}]: could not read entry "
                                   f"{key!r}: {exc}"}, 422)
+            # The map rows carry wrap encoding and arrowless strand, which
+            # the planner needs — but `_parse` emits only
+            # label/type/start/end/strand/color, and an att site is very
+            # often identified in `/note` alone. Audit 2026-12-06: that made
+            # `{entry: ...}` blind to sites the inline `features` form reads
+            # fine, i.e. the same molecule answered two different ways
+            # depending on how it was handed over. Fold the two identity
+            # qualifiers back on, matched by span so a skipped or flattened
+            # row cannot shift them onto a neighbour.
+            rows = _agent_map_rows_for_record(rec)
+            _total = len(getattr(rec, "seq", "") or "")
+            _circ = _record_is_circular(rec)
+            # Keyed by span AND feature type, and a key two different
+            # features both claim is dropped rather than guessed at. Audit
+            # 2026-12-06 (second pass): keyed on the span alone, a
+            # `misc_feature` overlapping a `misc_recomb` at the same
+            # coordinates got the recombination site's `/note` stamped onto
+            # it too, so one annotated attL1 was read as two and a valid
+            # plasmid was refused with "found [1, 1, 2]". Multi-valued
+            # qualifiers are joined, not truncated to the first line.
+            quals: "dict[tuple[int, int, str], dict]" = {}
+            clashed: "set[tuple[int, int, str]]" = set()
+            for f in getattr(rec, "features", []) or []:
+                b = _feat_bounds(f, _total, circular=_circ)
+                if b is None:
+                    continue
+                key = (int(b[0]), int(b[1]), str(getattr(f, "type", "")))
+                q = getattr(f, "qualifiers", None) or {}
+                keep: "dict[str, str]" = {}
+                for k in ("note", "standard_name"):
+                    v = q.get(k)
+                    if isinstance(v, (list, tuple)):
+                        v = "; ".join(str(x) for x in v if x)
+                    if v:
+                        keep[k] = str(v)
+                if not keep:
+                    continue
+                if key in quals and quals[key] != keep:
+                    clashed.add(key)
+                    continue
+                quals[key] = keep
+            for row in rows:
+                key = (int(row.get("start", -1)), int(row.get("end", -1)),
+                       str(row.get("type", "")))
+                if key in clashed:
+                    continue
+                for k, v in (quals.get(key) or {}).items():
+                    row.setdefault(k, v)
             resolved.append({
                 "name": entry.get("name") or key,
                 "sequence": str(getattr(rec, "seq", "") or ""),
-                "features": _agent_map_rows_for_record(rec),
+                "features": rows,
                 "circular": _record_is_circular(rec),
             })
             continue
@@ -108613,7 +108857,8 @@ def _h_plan_gateway(app, payload):
             "name": _sanitize_label(str(m.get("name") or f"molecule{i + 1}")),
             "sequence": clean,
             "features": [f for f in (feats or []) if isinstance(f, dict)],
-            "circular": bool(m.get("circular", True)),
+            # `bool("false")` is True — the trap `_payload_bool` exists for.
+            "circular": _payload_bool(m, "circular", True),
         })
     out = _gateway_plan(rxn, resolved[0], resolved[1])
     return out if out.get("ok") else (out, 422)
@@ -108676,7 +108921,10 @@ def _h_design_infusion_primers(app, payload):
     if "target_tm" in payload:
         try:
             kw["target_tm"] = float(payload["target_tm"])
-        except (TypeError, ValueError):
+        # OverflowError too: `float(10**400)` raises it, not ValueError, so a
+        # JSON body carrying a huge integer here left the handler as a 500
+        # instead of the 400 it is (audit 2026-12-06).
+        except (TypeError, ValueError, OverflowError):
             return ({"error": "invalid 'target_tm'"}, 400)
         if not (30.0 <= kw["target_tm"] <= 85.0):
             return ({"error": "'target_tm' must be between 30 and 85 °C"},
@@ -108788,8 +109036,15 @@ def _h_export_region(app, payload):
         return ({"error": "end < start means a span across the origin, and "
                           "this molecule is LINEAR — no such span exists on "
                           "it. Pass start <= end."}, 400)
-    if start == end:
-        return ({"error": "empty region (start == end)"}, 400)
+    # Measured the way the slice itself measures, not as `start == end`.
+    # Audit 2026-12-06: on a circular molecule `start == n, end == 0` names
+    # the origin twice — a 0 bp span — but passed the `start != end` test and
+    # exported an empty region stamped `start_1based = n + 1`, a coordinate
+    # the molecule does not have.
+    span_bp = ((end - start) % n) if end < start else (end - start)
+    if span_bp <= 0:
+        return ({"error": f"empty region: start {start} and end {end} name "
+                          f"the same position on this molecule"}, 400)
     kind = payload.get("kind", "nt")
     if not isinstance(kind, str) or kind not in ("nt", "protein", "genbank"):
         return ({"error": "'kind' must be one of 'nt', 'protein', "
@@ -108809,8 +109064,11 @@ def _h_export_region(app, payload):
         "start_1based": start + 1, "end_1based": end,
         "bp": len(sub), "wraps": bool(end < start),
     }
-    if basis_src:
-        out["basis_record"] = basis_src
+    # `_agent_stamp_basis`, not a bespoke `basis_record` key: `[INV-230]` says
+    # an entry-targeted answer carries `entry` + `collection` back, and the
+    # parity tests compare a canvas answer against an entry answer with
+    # exactly those keys removed.
+    _agent_stamp_basis(out, basis_src)
     if kind == "nt":
         out["sequence"] = sub
         out["fasta"] = f">{name} region {start + 1}..{end}\n{sub}\n"
@@ -112531,12 +112789,71 @@ def _h_delete_from_library(app, payload):
 
 
 
+def _agent_select_transfers(payload, transfers):
+    """Narrow a matched annotation list to the caller's ``select`` — the agent
+    half of the preview modal's tick column (issue #35).
+
+    ``select`` is a list of 0-based indices into the ``transfers`` THIS call
+    computed, and it is STRICT: a non-list, a non-integer, a bool, a duplicate
+    or an out-of-range index is a 400, never a silently dropped pick. A
+    present-but-empty ``select`` is also a 400 — an agent that meant "none"
+    should not apply, and reading ``[]`` as "all" is the
+    outcome-changing-ignored-key footgun this codebase keeps finding. The
+    subset keeps the scan's own order, so one Ctrl+Z still reverses the whole
+    batch exactly as the UI's partial apply does.
+
+    INDICES, not labels, because a label is not an identity here: the same
+    element legitimately matches at several positions, which is why
+    ``already_annotated`` dedups on the whole ``(label, start, end)`` span.
+    The apply step RE-SCANS, so an index only means something against a list
+    the caller just saw; the response reports ``selected_from`` (the count the
+    narrowing was applied to) so a mismatch with what the dry run returned is
+    visible in the answer rather than discovered later in the record.
+
+    Returns the narrowed LIST, or an ``({"error": …}, status)`` tuple the
+    caller returns as-is — the same value-or-error-tuple idiom the rest of
+    this file's validators use (`_coerce_int`, `_agent_dirty_guard`), so
+    `isinstance(result, tuple)` is the check.
+    """
+    raw = payload.get("select")
+    if raw is None:
+        return list(transfers)
+    if not isinstance(raw, list):
+        return ({"error": "'select' must be a list of 0-based indices "
+                          "into 'transfers'"}, 400)
+    if not raw:
+        return ({"error": "'select' is empty — omit it to apply every "
+                          "match, or don't apply"}, 400)
+    seen: "set[int]" = set()
+    picked: "list[int]" = []
+    for item in raw:
+        # `isinstance(True, int)` is True, and `transfers[True]` is row 1 —
+        # a bool is a caller mistake, not an index.
+        if isinstance(item, bool) or not isinstance(item, int):
+            return ({"error": f"'select' entry {item!r} is not an "
+                              "integer index"}, 400)
+        if not (0 <= item < len(transfers)):
+            return ({"error": f"'select' index {item} is out of range "
+                              f"— {len(transfers)} match(es) were "
+                              "found (0-based)"}, 400)
+        if item in seen:
+            return ({"error": f"'select' repeats index {item}"}, 400)
+        seen.add(item)
+        picked.append(item)
+    return [transfers[i] for i in sorted(picked)]
+
+
 @_agent_endpoint("transfer-annotations", write=True)
 def _h_transfer_annotations(app, payload):
     """Transfer features from a source plasmid (`source_id` in the
     library) onto the loaded record by sequence-identity matching.
     Body: ``{source_id: str, source_collection?: str, min_len?: int,
-    apply?: bool, dry_run?: bool}``.
+    apply?: bool, dry_run?: bool, select?: [int]}``.
+
+    ``select`` picks a SUBSET of the matches by 0-based index into
+    ``transfers`` — the agent equivalent of ticking rows in the preview
+    modal (issue #35). Omit it to transfer every match. See
+    `_agent_select_transfers` for the strictness rules.
 
     By DEFAULT this is a dry run: it returns the proposed transfers
     without mutating the record (a preview). To actually append the
@@ -112686,11 +113003,19 @@ def _h_transfer_annotations(app, payload):
     transfers = _find_annotation_transfers(
         source_record, rec, min_len=min_len,
     )
+    offered = len(transfers)
+    _narrowed = _agent_select_transfers(payload, transfers)
+    if isinstance(_narrowed, tuple):
+        return _narrowed
+    transfers = _narrowed
+    _sel_extra = ({"selected_from": offered}
+                  if payload.get("select") is not None else {})
     if not do_apply or not transfers:
         return {
             "transfers": transfers,
             "applied":   False,
             "count":     len(transfers),
+            **_sel_extra,
         }
 
     def _apply():
@@ -112719,6 +113044,7 @@ def _h_transfer_annotations(app, payload):
         "transfers": transfers,
         "applied":   True,
         "count":     len(transfers),
+        **_sel_extra,
     }
 
 
@@ -112730,11 +113056,18 @@ def _h_annotate_from_presets(app, payload):
     preset catalogue by exact sequence match, on both strands and across the
     origin on a circular record.
 
-    Body: ``{apply?: bool, dry_run?: bool, include_presets?: bool}``. Like
-    `transfer-annotations` this is a DRY RUN by default — it returns the
-    proposed features and changes nothing. Pass ``{"apply": true}`` to append
-    them. ``include_presets: false`` restricts the scan to the user's own
-    feature library.
+    Body: ``{apply?: bool, dry_run?: bool, include_presets?: bool,
+    select?: [int]}``. Like `transfer-annotations` this is a DRY RUN by
+    default — it returns the proposed features and changes nothing. Pass
+    ``{"apply": true}`` to append them. ``include_presets: false`` restricts
+    the scan to the user's own feature library.
+
+    ``select`` picks a SUBSET by 0-based index into ``transfers`` — the agent
+    equivalent of ticking rows in the preview modal (issue #35), and the
+    answer to a correct-but-unwanted call (a shipped `ori` inside a backbone
+    region annotated another way). Omit it to apply every match; see
+    `_agent_select_transfers` for the strictness rules. The response then
+    also carries ``selected_from``, the count the narrowing ran against.
 
     The counterpart to `transfer-annotations`, which needs a source plasmid
     you already have; this one needs nothing but the catalogue. Matching is
@@ -112801,6 +113134,17 @@ def _h_annotate_from_presets(app, payload):
     except Exception as exc:
         _log.exception("agent annotate-from-presets: scan failed")
         return ({"error": f"scan failed: {_scrub_path(str(exc))}"}, 500)
+    # `truncated` must stay a statement about the SCAN (did `max_transfers`
+    # hide matches), not about the caller's own narrowing — so it is computed
+    # against the offered count, before `select` is applied.
+    offered = len(transfers)
+    truncated = total > offered
+    _narrowed = _agent_select_transfers(payload, transfers)
+    if isinstance(_narrowed, tuple):
+        return _narrowed
+    transfers = _narrowed
+    _sel_extra = ({"selected_from": offered}
+                  if payload.get("select") is not None else {})
     if not do_apply or not transfers:
         return {
             "transfers":         transfers,
@@ -112808,7 +113152,8 @@ def _h_annotate_from_presets(app, payload):
             "count":             len(transfers),
             "already_annotated": already,
             "total_found":       total,
-            "truncated":         total > len(transfers),
+            "truncated":         truncated,
+            **_sel_extra,
         }
 
     def _apply():
@@ -112834,7 +113179,8 @@ def _h_annotate_from_presets(app, payload):
         "count":             len(transfers),
         "already_annotated": already,
         "total_found":       total,
-        "truncated":         total > len(transfers),
+        "truncated":         truncated,
+        **_sel_extra,
     }
 
 
@@ -118245,6 +118591,13 @@ _BUTTON_TOOLTIPS: "dict[str, str]" = {
     "btn-status-cancel": "Cancel the status change",
     "btn-multi-fasta-ok": "Import the records into a new collection",
     "btn-multi-fasta-cancel": "Cancel the multi-record import",
+    # ── Export a selected region (issue #29) ──
+    "btn-sel-nt-fa": "Write the selected bases to a FASTA file",
+    "btn-sel-nt-gb": "Write the selected region to a GenBank file, with the "
+                     "annotations inside it clipped and renumbered",
+    "btn-sel-aa-fa": "Translate the selection and write the protein to a "
+                     "FASTA file — the frame shown above is the one used",
+    "btn-sel-export-cancel": "Close without exporting anything",
     # ── Open / fetch / file ──
     "btn-open": "Open a plasmid file (.gb / .gbk / .dna / FASTA)",
     "btn-load": "Load the selection",
@@ -119860,15 +120213,25 @@ MarkedMapImageExportModal { align: center middle; }
 
 /* ── Annotation transfer modal ───────────────────────────── */
 AnnotationTransferModal { align: center middle; }
+/* 124 wide, not 110: the tick column plus six buttons (Select / All /
+   None / Apply ticked (N) / Apply all / Cancel) need the room, and a
+   button row that overflows is a button the user cannot reach
+   ([INV-95] hit exactly this with five radios in a 66-col dialog). */
+/* `max-width` is not decoration: the app's documented floor is
+   `_MIN_COLS` = 100, the button row is `align: right`, and a fixed box
+   wider than the screen pushes its RIGHTMOST buttons off it. At the
+   old fixed `width: 110` that already lost "Apply all" and "Cancel"
+   on a 100-column terminal — found while checking the new row fits. */
 #annot-box {
-    width: 110; height: 36;
+    width: 124; max-width: 95%; min-width: 72; height: 36;
     background: $surface; border: solid $primary; padding: 1 2;
 }
 #annot-title { background: $primary-darken-2; color: $text; padding: 0 1; margin-bottom: 1; text-align: center; }
 #annot-box Label { color: $text-muted; margin-top: 1; }
 #annot-table { height: 1fr; margin-top: 1; }
+#annot-count { height: 1; color: $text-muted; }
 #annot-btns  { align: right middle;  height: 3; margin-top: 1; }
-#annot-btns Button { margin-right: 1; }
+#annot-btns Button { margin-right: 1; min-width: 10; }
 
 /* ── Cross-collection library search modal ──────────────── */
 LibrarySearchModal { align: center middle; }
@@ -121507,9 +121870,13 @@ NcbiTaxonPickerModal { align: center middle; }
         # universal "find" reflex without colliding with Ctrl+F
         # (already bound to add-feature here).
         Binding("ctrl+slash",  "find_annotation",  "Find feature",  show=False, priority=True),
-        # Issue #29: export just the selected region. ctrl+shift+x
-        # because ctrl+x is cut and ctrl+e/ctrl+shift+e are taken
-        # by the chat export and the map-image export.
+        # Issue #29: export just the selected region. Alt+Shift+X is the
+        # terminal-safe PRIMARY; ctrl+shift+x is a bonus alias only, because
+        # on terminals without the Kitty keyboard protocol it collapses to
+        # ctrl+x (= cut) and never fires at all ([PIT-14]). ctrl+e and
+        # ctrl+shift+e were already taken by the chat export and the
+        # map-image export.
+        Binding("alt+shift+x", "export_selection", "Export selection", show=False, priority=True),
         Binding("ctrl+shift+x", "export_selection", "Export selection", show=False, priority=True),
         # Off-footer (still bound). Alt+K ("Keep") is the terminal-safe
         # primary — Ctrl+Shift+A collapses to Ctrl+A (= Select all) on
@@ -126826,7 +127193,8 @@ NcbiTaxonPickerModal { align: center middle; }
                             f"{label}_protein", "fa"),
                         subtitle=f"[{label}]  {len(aa)} aa  ({note})",
                     ),
-                    callback=self._notify_region_export,
+                    callback=lambda s: self._notify_region_export(
+                        s, unit="aa"),
                 )
             else:
                 subrec = _selection_subrecord(rec, start, end, name=label)
@@ -126845,8 +127213,15 @@ NcbiTaxonPickerModal { align: center middle; }
             callback=_chain,
         )
 
-    def _notify_region_export(self, summary) -> None:
-        """Shared success toast for the three region-export chains."""
+    def _notify_region_export(self, summary, *, unit: str = "bp") -> None:
+        """Shared success toast for the three region-export chains.
+
+        ``unit`` because the FASTA writer counts CHARACTERS and reports them
+        as `bp` — correct for the two nucleotide chains and wrong for the
+        protein one, which used to toast "Exported 234 bp" for 234 residues
+        (audit 2026-12-06). The exporter cannot know which it wrote; the
+        chain that called it can.
+        """
         if not summary:
             return
         path = summary.get("path", "?")
@@ -126854,9 +127229,9 @@ NcbiTaxonPickerModal { align: center middle; }
         feats = summary.get("features")
         if feats is not None:
             self._notify_success(
-                f"Exported {feats} features / {bp} bp → {path}", timeout=8)
+                f"Exported {feats} features / {bp} {unit} → {path}", timeout=8)
         else:
-            self._notify_success(f"Exported {bp} bp → {path}", timeout=8)
+            self._notify_success(f"Exported {bp} {unit} → {path}", timeout=8)
 
     @_action_log("app.export.fasta")
     def action_export_fasta(self) -> None:
@@ -135469,6 +135844,12 @@ def _agent_headless_for_no_tty(enable_agent_api: bool, stdin_isatty: bool) -> bo
     return bool(enable_agent_api) and not stdin_isatty
 
 
+# The smallest terminal the TUI is laid out for. Module-level rather than a
+# `main()` local so a modal's CSS and the tests that check it fits can both
+# name the same floor: a dialog box wider than this, with a right-aligned
+# button row, pushes its rightmost buttons off the screen (which is what
+# `#annot-box`'s fixed `width: 110` did to Cancel — issue #35's sibling find).
+_MIN_TERM_COLS, _MIN_TERM_ROWS = 100, 30
 
 
 def main():
@@ -135848,7 +136229,7 @@ def main():
     # too small for the panels + modals to render legibly. The bulk-import
     # picker, BlastModal, and DomesticatorModal all assume ≥ 100 cols by
     # ~30 rows; smaller and the user sees overflow / clipped buttons.
-    _MIN_COLS, _MIN_ROWS = 100, 30
+    _MIN_COLS, _MIN_ROWS = _MIN_TERM_COLS, _MIN_TERM_ROWS
     try:
         _term_cols, _term_rows = shutil.get_terminal_size((_MIN_COLS, _MIN_ROWS))
     except OSError:

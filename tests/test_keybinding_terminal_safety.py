@@ -166,3 +166,78 @@ async def test_plain_c_clears_marks_only_when_table_focused():
         assert search.value == "c", f"'c' did not reach the search box: {search.value!r}"
         assert panel._marked_ids == {"someid"}, "'c' cleared marks while typing in search"
         app.exit()
+
+
+class TestHelpOverlayScopesItsOwnClaim:
+    """Issue #32 (funnirudh) — the overlay opened by promising that "Every
+    key shown works on every terminal" and then listed 26 `Alt+…` bindings
+    that, on a stock macOS terminal, none of them do: Option composes
+    characters (Option+L types the negation sign) instead of being sent as
+    Meta. The one line the user reads told them their problem could not
+    exist, and the in-app help never mentioned either escape hatch.
+    """
+
+    def test_the_overlay_no_longer_claims_every_key_works_everywhere(self):
+        assert "works on every" not in sc._HELP_BODY_MD
+
+    def test_the_overlay_points_a_dead_alt_key_at_its_own_answer(self):
+        h = sc._HELP_BODY_MD
+        assert "Alt+" in h and "does nothing" in h
+        assert "ESCDELAY" in h, "the relaxation knob is not named"
+
+    def test_the_esc_prefix_alias_is_documented_with_its_timing_bound(self):
+        """The alias is real, but NOT unconditional.
+
+        Textual holds a lone `Esc` for `ESCAPE_DELAY` and then reports it on
+        its own, so `Esc` `X` typed by hand only reaches `Alt+X` if the
+        second key lands inside that window. Issue #32 proposed stating the
+        alias with no caveat, which would have swapped one overclaim for
+        another — so the number is asserted here against Textual's own
+        constant rather than written down and left to rot.
+        """
+        from textual import constants
+        ms = round(constants.ESCAPE_DELAY * 1000)
+        assert f"{ms} ms" in sc._HELP_BODY_MD, (
+            f"help quotes a different window than Textual's "
+            f"ESCAPE_DELAY ({ms} ms)")
+
+    def test_the_click_debug_row_advertises_what_it_actually_diagnoses(self):
+        """`Alt+M` reports the modifiers that ARRIVED, so it answers "is my
+        Alt key reaching the app" as much as "did Shift+click survive" —
+        and it is itself an Alt binding, so it has to name the Esc route."""
+        h = sc._HELP_BODY_MD
+        row = next(ln for ln in h.splitlines()
+                   if ln.startswith("| `Alt+M`"))
+        assert "arrived" in row.lower()
+        assert "Alt" in row
+
+    def test_the_macos_note_is_appended_only_on_darwin(self):
+        """One constant, appended — not per-platform fragments interpolated
+        through the body (issue #32's own implementation note, and the
+        reason `_HELP_BODY_MD` is a single constant)."""
+        mac = sc._help_body_for_platform("darwin")
+        lin = sc._help_body_for_platform("linux")
+        win = sc._help_body_for_platform("win32")
+        assert lin == sc._HELP_BODY_MD
+        assert win == sc._HELP_BODY_MD
+        assert mac.startswith(sc._HELP_BODY_MD)
+        assert len(mac) > len(lin)
+        for cue in ("Option", "Terminal.app", "iTerm2", "Ghostty",
+                    "macos-option-as-alt"):
+            assert cue in mac, f"macOS note omits {cue}"
+            assert cue not in lin, f"{cue} leaked onto non-macOS help"
+
+    def test_the_macos_note_does_not_relabel_the_keystroke(self):
+        """Explicit non-goal in the report: no parallel Mac column and no
+        glyph relabelling. Cmd is never deliverable to a terminal program,
+        and a bare Option glyph would imply the opposite of the point."""
+        mac = sc._help_body_for_platform("darwin")
+        for glyph in ("⌥", "⌘", "⇧"):   # Option, Cmd, Shift
+            assert glyph not in mac, f"relabelled the keystroke with {glyph}"
+
+    def test_the_help_body_carries_no_backslashes(self):
+        """[INV-166]: the body is a NON-raw triple-quoted string, so a
+        stray backslash is an invalid escape sequence and a SyntaxWarning
+        on every import."""
+        assert "\\" not in sc._HELP_BODY_MD
+        assert "\\" not in sc._HELP_MACOS_ALT_MD

@@ -36,12 +36,19 @@ import splicecraft_presets as P
 
 _TERM = (160, 48)
 
-# Aggregate digest over the whole catalogue: name, feature_type, strand and
-# sequence of every entry, in catalogue order. A deliberate data change updates
-# this constant in the same commit; an accidental one fails loudly here.
-# Descriptions and colours are deliberately OUT of the digest — prose and
-# palette tweaks shouldn't need a test edit, but a base never changes silently.
-_CATALOGUE_DIGEST = "42ddf2118880990def15d6d968b2073981e85bf5362f6bbcaba88a1b57f9ea44"
+# Aggregate digest over the whole catalogue: name, feature_type, strand,
+# sequence AND aliases of every entry, in catalogue order. A deliberate data
+# change updates this constant in the same commit; an accidental one fails
+# loudly here.
+#
+# Descriptions and colours stay OUT — prose and palette tweaks shouldn't need
+# a test edit. ALIASES came IN on 2026-12-06 ([INV-237]): they are not
+# presentation, they are the search keys `_preset_matches` routes on, so a
+# wrong one sends a user to the wrong element. Both defects of this class so
+# far hid in the half the digest did not hash — `[INV-206]`'s mislabelled
+# kanamycin kinase (a NAME, since covered) and `pTetL promoter`'s `pTet`
+# alias, which claimed an element with no tet operator was the Tn10 promoter.
+_CATALOGUE_DIGEST = "d01beb4c9849a2ac56276805306d73b5245aeb2dec374c19a24ec31628ae7102"
 _CATALOGUE_COUNT = 117
 
 
@@ -55,6 +62,9 @@ def _catalogue_digest() -> str:
         h.update(str(e["strand"]).encode())
         h.update(b"\x00")
         h.update(str(e["sequence"]).encode())
+        h.update(b"\x00")
+        h.update("\x1f".join(str(a) for a in (e.get("aliases") or [])
+                             ).encode())
         h.update(b"\x1e")
     return h.hexdigest()
 
@@ -1552,3 +1562,421 @@ class TestPresetsCanNeverReachDisk:
         sc._save_features(entries)
         after = sc._load_features()
         assert [e["name"] for e in after] == ["mine"]
+
+
+# ── [INV-237]: the half of a preset the digest did not hash ─────────────────
+
+class TestTetLPresetIsNotTheTn10System:
+    """`pTetL promoter`'s SEQUENCE is right: a byte-exact extraction of the
+    feature GenBank PZ366119.1 itself labels `PtetL`, so `[INV-194]`'s
+    curation rule held. What was wrong was the half of the entry the
+    catalogue digest did not hash — the description claimed the Tn10
+    TetR/tetO system, and an alias claimed the name `pTet`.
+
+    These assertions pin the BIOLOGY that makes that claim false, so an
+    attempt to "restore" the TetR wording fails here, with the reason.
+    """
+
+    # Both Tn10 operator consensuses, for the measurement below.
+    OPERATORS = {"class B": "TCCCTATCAGTGATAGAGA",
+                 "class A": "ACTCTATCATTGATAGAGT"}
+
+    def _entry(self):
+        e = next((x for x in P._FEATURE_PRESETS
+                  if x["name"] == "pTetL promoter"), None)
+        assert e is not None, "the pTetL preset is gone"
+        return e
+
+    def test_it_contains_no_tet_operator(self):
+        """TetR cannot repress what it has no operator to bind. Measured: 9
+        and 8 mismatches out of 19 — i.e. no operator at all, since a real
+        tetO site matches its consensus nearly exactly."""
+        s = self._entry()["sequence"]
+        for label, op in self.OPERATORS.items():
+            best = min(sum(1 for a, b in zip(s[i:i + len(op)], op) if a != b)
+                       for i in range(len(s) - len(op) + 1))
+            assert best >= 7, (
+                f"tetO {label} matches within {best}/{len(op)} mismatches — "
+                f"if a real operator is present the TetR description would "
+                f"be right and this test is what is wrong")
+        # The invariant core of every tetO half-site.
+        assert "TCTATCA" not in s
+
+    def test_it_carries_a_translational_attenuation_leader(self):
+        """What DOES regulate it: a 5-codon leader peptide whose tandem stop
+        sets up ribosome-mediated attenuation, the tetL/tetM mechanism."""
+        from Bio.Seq import Seq
+        s = self._entry()["sequence"]
+        i = s.find("ATGAAGTGT")
+        assert i >= 0, "the leader peptide ORF is gone"
+        assert str(Seq(s[i:i + 21]).translate()) == "MKCNE**"
+
+    def test_it_does_not_claim_the_pTet_name(self):
+        aliases = [str(a) for a in (self._entry().get("aliases") or [])]
+        assert "pTet" not in aliases
+        assert not any(a.lower() == "ptet" for a in aliases), aliases
+
+    def test_the_tetR_parts_it_redirects_to_exist(self):
+        """The description sends the user elsewhere for TetR regulation, so
+        those names have to be real — a dead pointer is its own defect."""
+        names = {x["name"] for x in P._FEATURE_PRESETS}
+        desc = self._entry()["description"]
+        for pointer in ("tet operator (tetO2)", "TetR/TetA (tetA)"):
+            assert pointer in desc, f"{pointer!r} dropped from the description"
+            assert pointer in names, f"{pointer!r} is not a real preset"
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Issue #35 — picking WHICH matched annotations to add
+# ═══════════════════════════════════════════════════════════════════════════
+# `AnnotationTransferModal` is the preview both "Transfer annotations from…"
+# and "Annotate from library + presets…" push, and it offered exactly two
+# answers: take every match, or take none. Matching is by sequence, so a
+# correct-but-unwanted call (an `ori` inside a backbone region the user
+# annotates their own way) had no middle answer.
+
+def _fake_transfers(n: int) -> list:
+    return [{"label": f"feat{i}", "type": "misc_feature",
+             "target_start": i * 100, "target_end": i * 100 + 50,
+             "target_strand": 1 if i % 2 == 0 else -1, "length": 50,
+             "qualifiers": {}} for i in range(n)]
+
+
+class TestAnnotationTransferPicker:
+    """Space ticks a row; "Apply ticked" dismisses with exactly those, in
+    row order; "Apply all" still means all."""
+
+    async def _open(self, pilot, app, transfers):
+        got: list = []
+        app.push_screen(sc.AnnotationTransferModal("src", "dst", transfers),
+                        callback=got.append)
+        await pilot.pause()
+        await pilot.pause(0.1)
+        return app.screen, got
+
+    async def test_space_ticks_the_row_under_the_cursor(self):
+        app = sc.PlasmidApp()
+        async with app.run_test(size=_TERM) as pilot:
+            await pilot.pause()
+            m, _ = await self._open(pilot, app, _fake_transfers(5))
+            t = m.query_one("#annot-table", sc.DataTable)
+            assert t.row_count == 5
+            t.focus()
+            await pilot.pause()
+            for row in (1, 3):
+                t.move_cursor(row=row)
+                await pilot.pause()
+                await pilot.press("space")
+                await pilot.pause()
+            assert m._selected == {1, 3}
+            # The tick is VISIBLE, and the cursor did not run away — so
+            # Space-Space-Space walks the list.
+            assert [t.get_row_at(i)[0] for i in range(5)] == \
+                   [" ", "✓", " ", "✓", " "]
+            assert t.cursor_row == 3
+            # Toggling off is the same key.
+            await pilot.press("space")
+            await pilot.pause()
+            assert m._selected == {1}
+
+    async def test_apply_ticked_returns_exactly_the_ticked_rows(self):
+        app = sc.PlasmidApp()
+        async with app.run_test(size=_TERM) as pilot:
+            await pilot.pause()
+            m, got = await self._open(pilot, app, _fake_transfers(6))
+            m._selected = {4, 0, 2}
+            m._repopulate()
+            await pilot.pause()
+            m.query_one("#btn-annot-apply-sel", sc.Button).press()
+            await pilot.pause()
+            await pilot.pause(0.1)
+            assert got and [x["label"] for x in got[0]] == \
+                   ["feat0", "feat2", "feat4"]
+
+    async def test_apply_ticked_is_unreachable_until_something_is_ticked(self):
+        """Nothing ticked must not quietly mean "all" — the button that
+        means all says all ([[feedback_bulk_destructive_one_undo]])."""
+        app = sc.PlasmidApp()
+        async with app.run_test(size=_TERM) as pilot:
+            await pilot.pause()
+            m, got = await self._open(pilot, app, _fake_transfers(3))
+            btn = m.query_one("#btn-annot-apply-sel", sc.Button)
+            assert btn.disabled is True
+            m._selected = {1}
+            m._repopulate()
+            await pilot.pause()
+            assert btn.disabled is False
+            assert "1" in str(btn.label)
+            m._selected.clear()
+            m._repopulate()
+            await pilot.pause()
+            assert btn.disabled is True
+            assert got == []
+
+    async def test_apply_all_still_means_all_whatever_is_ticked(self):
+        app = sc.PlasmidApp()
+        async with app.run_test(size=_TERM) as pilot:
+            await pilot.pause()
+            m, got = await self._open(pilot, app, _fake_transfers(5))
+            m._selected = {2}
+            m._repopulate()
+            await pilot.pause()
+            m.query_one("#btn-annot-apply", sc.Button).press()
+            await pilot.pause()
+            await pilot.pause(0.1)
+            assert got and len(got[0]) == 5
+
+    async def test_all_and_none_buttons(self):
+        app = sc.PlasmidApp()
+        async with app.run_test(size=_TERM) as pilot:
+            await pilot.pause()
+            m, _ = await self._open(pilot, app, _fake_transfers(7))
+            m.query_one("#btn-annot-all", sc.Button).press()
+            await pilot.pause()
+            assert m._selected == set(range(7))
+            m.query_one("#btn-annot-none", sc.Button).press()
+            await pilot.pause()
+            assert m._selected == set()
+
+    async def test_every_button_is_reachable_at_the_minimum_terminal(self):
+        """`_MIN_COLS` x `_MIN_ROWS` is the floor the app documents, the
+        button row is right-aligned, and a fixed box wider than the screen
+        pushes its rightmost buttons off it — which is what the old
+        `width: 110` did to Cancel at 100 columns."""
+        for size in ((sc._MIN_TERM_COLS, sc._MIN_TERM_ROWS),
+                     (124, 34), _TERM):
+            app = sc.PlasmidApp()
+            async with app.run_test(size=size) as pilot:
+                await pilot.pause()
+                m, _ = await self._open(pilot, app, _fake_transfers(8))
+                btns = list(m.query("#annot-btns Button"))
+                assert len(btns) == 6
+                off = [str(b.label) for b in btns
+                       if b.region.right > size[0] or b.region.x < 0]
+                assert not off, f"off-screen at {size}: {off}"
+
+    async def test_a_partial_apply_lands_only_the_picked_features(self):
+        """End to end through the real action: offer the preset matches,
+        tick two, and only those two reach the record — still as ONE undo."""
+        sc._save_features([])
+        app = sc.PlasmidApp()
+        async with app.run_test(size=_TERM) as pilot:
+            await pilot.pause()
+            await pilot.pause()
+            app._apply_record(_circular_record(_pseudo_vector(), "pTest"))
+            await pilot.pause()
+            await pilot.pause()
+            assert len(app._current_record.features) == 0
+            app.action_annotate_from_presets()
+            for _ in range(12):
+                await pilot.pause()
+                if isinstance(app.screen, sc.AnnotationTransferModal):
+                    break
+            m = app.screen
+            assert len(m._transfers) >= 4
+            want = [m._transfers[0]["label"], m._transfers[2]["label"]]
+            m._selected = {0, 2}
+            m._repopulate()
+            await pilot.pause()
+            m.query_one("#btn-annot-apply-sel", sc.Button).press()
+            for _ in range(8):
+                await pilot.pause()
+                if not isinstance(app.screen, sc.AnnotationTransferModal):
+                    break
+            feats = app._current_record.features
+            assert [sc._feat_label(f) for f in feats] == want
+            # And each one still sits on the bases it names.
+            for f in feats:
+                preset = P._find_preset(sc._feat_label(f))
+                assert preset is not None
+                assert str(f.extract(app._current_record.seq)).upper() == \
+                    preset["sequence"]
+            app.action_undo()
+            await pilot.pause()
+            await pilot.pause()
+            assert len(app._current_record.features) == 0
+
+
+class TestAgentSelectSubset:
+    """`select` is the agent half of the preview modal's tick column: pick a
+    subset of the matches by 0-based index, strictly validated."""
+
+    async def _run(self, payload, *, load=True):
+        sc._save_features([])
+        app = sc.PlasmidApp()
+        out = {}
+        async with app.run_test(size=_TERM) as pilot:
+            await pilot.pause()
+            await pilot.pause()
+            if load:
+                app._apply_record(_circular_record(_pseudo_vector(), "pTest"))
+                await pilot.pause()
+                await pilot.pause()
+            fn, _w = sc._state._AGENT_HANDLERS["annotate-from-presets"]
+            import asyncio
+            out["result"] = await asyncio.to_thread(fn, app, payload)
+            for _ in range(8):
+                await pilot.pause()
+            out["features"] = list(app._current_record.features) if load else []
+        return out
+
+    async def test_select_applies_only_the_named_indices(self):
+        full = await self._run({})
+        offered = full["result"]["count"]
+        assert offered >= 4
+        want = [full["result"]["transfers"][i]["label"] for i in (0, 2)]
+        got = await self._run({"apply": True, "select": [2, 0]})
+        r = got["result"]
+        assert r["applied"] is True
+        assert r["count"] == 2
+        assert r["selected_from"] == offered
+        # Scan order, not the order the indices were given in — so one undo
+        # reverses the batch the same way the UI's partial apply does.
+        assert [t["label"] for t in r["transfers"]] == want
+        assert [sc._feat_label(f) for f in got["features"]] == want
+
+    async def test_select_narrows_a_dry_run_too(self):
+        got = await self._run({"select": [1]})
+        r = got["result"]
+        assert r["applied"] is False and r["count"] == 1
+        assert got["features"] == []
+
+    async def test_truncated_still_describes_the_scan_not_the_selection(self):
+        """`truncated` answers "did `max_transfers` hide matches" — narrowing
+        to one row must not start claiming the catalogue was truncated."""
+        got = await self._run({"select": [0]})
+        assert got["result"]["truncated"] is False
+        capped = await self._run({"max_transfers": 2})
+        assert capped["result"]["truncated"] is True
+
+    async def test_omitting_select_is_unchanged_and_says_nothing_extra(self):
+        got = await self._run({"apply": True})
+        r = got["result"]
+        assert "selected_from" not in r
+        assert len(got["features"]) == r["count"]
+
+    @pytest.mark.parametrize("sel", [
+        "0", {"0": 1}, 3.0, [0.5], ["0"], [True], [None],
+    ])
+    async def test_select_must_be_a_list_of_integers(self, sel):
+        got = await self._run({"apply": True, "select": sel})
+        body, code = got["result"]
+        assert code == 400, (sel, got["result"])
+        assert "select" in body["error"]
+        assert got["features"] == [], "a rejected select must change nothing"
+
+    async def test_an_empty_select_is_refused_not_read_as_all(self):
+        got = await self._run({"apply": True, "select": []})
+        body, code = got["result"]
+        assert code == 400 and "empty" in body["error"]
+        assert got["features"] == []
+
+    async def test_an_out_of_range_index_is_refused_not_dropped(self):
+        full = await self._run({})
+        n = full["result"]["count"]
+        for bad in (n, n + 50, -1):
+            got = await self._run({"apply": True, "select": [0, bad]})
+            body, code = got["result"]
+            assert code == 400, (bad, got["result"])
+            assert "out of range" in body["error"]
+            assert got["features"] == []
+
+    async def test_a_repeated_index_is_refused_not_applied_twice(self):
+        got = await self._run({"apply": True, "select": [1, 1]})
+        body, code = got["result"]
+        assert code == 400 and "repeats" in body["error"]
+        assert got["features"] == []
+
+
+def test_select_resolver_is_shared_by_both_annotation_endpoints():
+    """The UI picker lands on ONE modal that both File-menu actions push, so
+    the agent side resolves `select` through one helper too."""
+    import inspect
+    for name in ("transfer-annotations", "annotate-from-presets"):
+        fn, _w = sc._state._AGENT_HANDLERS[name]
+        src = inspect.getsource(fn)
+        assert "_agent_select_transfers(payload, transfers)" in src, name
+        # The decorator must sit on the HANDLER, not on the helper that was
+        # inserted above it — see [INV-238].
+        assert fn.__name__ == {"transfer-annotations": "_h_transfer_annotations",
+                               "annotate-from-presets":
+                                   "_h_annotate_from_presets"}[name], name
+        assert "select" in (inspect.getdoc(fn) or ""), name
+
+
+class TestAgentSelectOnTransferAnnotations:
+    """The same `select` on the OTHER endpoint that shares the picker modal,
+    driven for real rather than asserted from source text."""
+
+    def _source_and_target(self):
+        from Bio.Seq import Seq
+        from Bio.SeqRecord import SeqRecord
+        from Bio.SeqFeature import SeqFeature, FeatureLocation
+        import random
+        rng = random.Random(35)
+        blocks = ["".join(rng.choice("ACGT") for _ in range(60))
+                  for _ in range(4)]
+        pad = lambda k: "".join(rng.choice("ACGT") for _ in range(k))
+        src_seq = pad(100).join([""] + blocks) + pad(100)
+        src = SeqRecord(Seq(src_seq), id="pSrc", name="pSrc",
+                        annotations={"molecule_type": "DNA",
+                                     "topology": "circular"})
+        at = 0
+        for i, b in enumerate(blocks):
+            at = src_seq.index(b, at)
+            src.features.append(SeqFeature(
+                FeatureLocation(at, at + len(b), strand=1),
+                type="misc_feature",
+                qualifiers={"label": [f"block{i}"]}))
+            at += len(b)
+        # The target carries the same four blocks, differently spaced, with
+        # no annotation of its own.
+        tgt_seq = pad(37).join([""] + blocks) + pad(211)
+        tgt = SeqRecord(Seq(tgt_seq), id="pTgt", name="pTgt",
+                        annotations={"molecule_type": "DNA",
+                                     "topology": "circular"})
+        return src, tgt
+
+    async def _run(self, payload):
+        src, tgt = self._source_and_target()
+        app = sc.PlasmidApp()
+        out = {}
+        async with app.run_test(size=_TERM) as pilot:
+            await pilot.pause()
+            await pilot.pause()
+            app.query_one("#library", sc.LibraryPanel).add_entry(src)
+            for _ in range(8):
+                await pilot.pause()
+            app._apply_record(tgt)
+            await pilot.pause()
+            await pilot.pause()
+            fn, _w = sc._state._AGENT_HANDLERS["transfer-annotations"]
+            import asyncio
+            out["result"] = await asyncio.to_thread(
+                fn, app, {"source_id": "pSrc", **payload})
+            for _ in range(8):
+                await pilot.pause()
+            out["labels"] = [sc._feat_label(f)
+                             for f in app._current_record.features]
+        return out
+
+    async def test_all_four_blocks_transfer_by_default(self):
+        got = await self._run({"apply": True})
+        assert got["result"]["count"] == 4, got["result"]
+        assert got["labels"] == ["block0", "block1", "block2", "block3"]
+        assert "selected_from" not in got["result"]
+
+    async def test_select_transfers_only_the_picked_blocks(self):
+        got = await self._run({"apply": True, "select": [3, 1]})
+        r = got["result"]
+        assert r["count"] == 2 and r["selected_from"] == 4
+        assert got["labels"] == ["block1", "block3"]
+
+    async def test_a_bad_select_refuses_and_transfers_nothing(self):
+        for bad, frag in (([], "empty"), ([9], "out of range"),
+                          ([0, 0], "repeats"), ("1", "select")):
+            got = await self._run({"apply": True, "select": bad})
+            body, code = got["result"]
+            assert code == 400, (bad, got["result"])
+            assert frag in body["error"]
+            assert got["labels"] == []

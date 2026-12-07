@@ -650,6 +650,128 @@ def _primer_binding_for_map(primer_seq: str, strand: int, template: str,
                                      hint_start, circular=circular)
 
 
+# Placing a primer whose ORIENTATION is unknown. ───────────────────────────
+#
+# `strand` on a stored primer is +1 / -1 when the app DESIGNED the oligo
+# against a template, and `None` when it did not: `_import_primers_from_csv`
+# stores `strand: None` alongside `pos_start`/`pos_end: None`, because an
+# oligo ordered from a spreadsheet has no template to be forward or reverse
+# OF. `None` is the RIGHT thing to store — orientation is a property of the
+# primer + template PAIR, not of the oligo, and the same 20-mer is forward on
+# one plasmid and reverse on the next — so the PLACEMENT path is what has to
+# resolve it.
+#
+# Issue #34 (2026-12-07, reported by ukleiner): every placement call site
+# coerced the unknown away with `int(strand or 1)`, i.e. silently ASSUMED
+# forward, and the forward role only ever looks for the primer's own 3'
+# suffix on the TOP strand. So a reverse-orientation oligo imported from a
+# CSV — about half of any real primer collection — was refused with "does
+# not bind this plasmid" although it anneals perfectly, while Ctrl+F
+# (`both_strands=True`) and the Primer Check tab (`_primer_binding_sites`,
+# which searches both roles) both found it. The forward half that DID place
+# was drawn with `strand=None`: an arrowless bar with no 5'→3' direction.
+# Two symptoms, one assumption.
+_PRIMER_STRAND_UNKNOWN: int = 0
+
+
+def _coerce_primer_strand(strand) -> int:
+    """A stored primer's `strand` as +1, -1, or `_PRIMER_STRAND_UNKNOWN` (0).
+
+    Anything that isn't exactly +1 / -1 — 0, None, a missing key, `"fwd"`,
+    a float, a list — reads as UNKNOWN rather than as forward. Guessing
+    forward is what issue #34 was."""
+    try:
+        s = int(strand)
+    except (TypeError, ValueError):
+        return _PRIMER_STRAND_UNKNOWN
+    return s if s in (1, -1) else _PRIMER_STRAND_UNKNOWN
+
+
+def _primer_binding_with_strand(primer_seq: str, strand, template: str,
+                                total: int, hint_start: "int | None" = None,
+                                *, circular: bool = True,
+                                ) -> "tuple[int, int, int] | None":
+    """Where to DRAW a primer AND which way it points:
+    ``(pos_start, pos_end, strand)`` — the `_primer_binding_for_map` pair plus
+    the orientation actually used — or None when the oligo anneals in neither
+    orientation.
+
+    A KNOWN `strand` (+1 / -1) is honoured EXACTLY: one role is tried and the
+    answer is `_primer_binding_for_map`'s, unchanged, so every caller that
+    designed its own primers keeps bit-identical behaviour. Anything else
+    means the orientation is unknown (see `_coerce_primer_strand`) and BOTH
+    roles are tried.
+
+    Resolving an unknown orientation is a MEASUREMENT, in tiers, never a
+    guess:
+
+      1. An exact 3'-anchored binding (`_rederive_primer_binding`) in one
+         role and not the other settles it. When both roles anneal exactly,
+         the LONGER anchor wins — 20 bases of exact annealing is better
+         evidence than 13.
+      2. Only if NEITHER role anneals exactly: the designed-mismatch
+         footprint (`_locate_mismatched_primer`), same rule. Tiered rather
+         than scored on one scale, because the mismatch finder always
+         returns the primer's FULL length while the exact finder returns
+         only the matched anchor — so a single length comparison would let a
+         sloppy 80 %-identity reverse footprint beat a clean 18/20 forward
+         anneal.
+      3. A dead tie — equal spans in both roles — resolves FORWARD. That
+         needs the oligo's 3' anchor AND its reverse complement both on the
+         top strand at the same length: either a palindromic 3' end, where
+         the two roles describe the SAME bases and the arrow direction is
+         arbitrary, or two genuine sites in opposite roles. Forward keeps the
+         answer deterministic and matches what callers used to assume; set
+         the primer's strand explicitly to override it.
+
+    A degenerate `pos_end == pos_start` hit is not usable evidence and is
+    discarded before the comparison — its wrap-aware span measures a full
+    turn of the plasmid and would win every tie it entered.
+    """
+    known = _coerce_primer_strand(strand)
+    if known:
+        rb = _primer_binding_for_map(primer_seq, known, template, total,
+                                     hint_start, circular=circular)
+        return None if rb is None else (rb[0], rb[1], known)
+    if total <= 0:
+        return None
+
+    def _span(hit: "tuple[int, int]") -> int:
+        s, e = hit
+        return (e - s) if e > s else (total - s + e)
+
+    def _better_role(resolve) -> "tuple[int, int, int] | None":
+        """Run one tier's finder in BOTH roles and pick the winner."""
+        hits: "dict[int, tuple[int, int]]" = {}
+        for role in (1, -1):
+            h = resolve(role)
+            # A degenerate span is not evidence, and `_span` would score it a
+            # full turn of the plasmid — i.e. it would win every comparison.
+            if h is not None and h[0] != h[1]:
+                hits[role] = h
+        if not hits:
+            return None
+        if len(hits) == 1:
+            role, (s, e) = next(iter(hits.items()))
+            return (s, e, role)
+        fwd, rev = hits[1], hits[-1]
+        if _span(rev) > _span(fwd):
+            return (rev[0], rev[1], -1)
+        return (fwd[0], fwd[1], 1)
+
+    # `_primer_binding_for_map`'s own hint normalisation, so each finder is
+    # called exactly as it calls them (and so the two hint types stay
+    # separate — one takes `int`, the other `int | None`).
+    hint_exact: int = (hint_start if hint_start is not None
+                       and hint_start >= 0 else 0)
+    exact = _better_role(lambda role: _rederive_primer_binding(
+        primer_seq, role, template, total, hint_exact, circular=circular))
+    if exact is not None:
+        return exact
+    return _better_role(lambda role: _locate_mismatched_primer(
+        primer_seq, role, template, total, hint_start, circular=circular))
+
+
 # ── primer-CHECK binding finder (Phase D, moved from hub) ──────────────────
 # Mismatch-tolerant 3'-anchored binding-site list (which sites a primer binds, with
 # identity %) + the confidence glyph. Verified by the real-plasmid golden

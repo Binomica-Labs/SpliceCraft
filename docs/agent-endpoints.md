@@ -82,6 +82,7 @@ Regenerate with `python3 scripts/gen_agent_endpoint_index.py`.
 | `delete-protocol-collection` | W | Delete a protocol collection AND every protocol in it. Body: `{name}`. |
 | `design-gb-part` | R | Design Golden Braid / MoClo domestication primers. Body: `{template, start, end, part_type, grammar?, target_tm?, codon_taxid?,… |
 | `design-guides` | R | CRISPR guide design over the loaded plasmid or a supplied sequence. |
+| `design-infusion-primers` | R | Design In-Fusion / homology-directed cloning primers (issue #18). Body: `{vector, insert, start, end, homology_bp?: int = 15, target_tm?: float =… |
 | `design-mutagenesis` | R | Design SOE-PCR primers for a single-site mutation. Body: `{cds_dna, mutation, codon_taxid?}`. `mutation` is a string like `"W140F"` (WT-aa,… |
 | `design-primers` | R | Primer-pair design over a target region. Body: `{template, start?, end?, mode?: "detection"\|"cloning"\|"generic"\|"allele_specific", target_tm?:… |
 | `design-rbs` | R | Reverse-design a 5'UTR (Shine-Dalgarno + spacer) for a target relative RBS strength. Body: `{cds, target}` — `cds` begins with the start codon,… |
@@ -106,6 +107,7 @@ Regenerate with `python3 scripts/gen_agent_endpoint_index.py`.
 | `export-map-image` | W | Render the LOADED plasmid's circular map to `path` as PNG or SVG. Body: `{path, format?, size?, transparent?, labels?, sites?}`. `format` ∈… |
 | `export-migrate-archive` | W | Package ALL user data into one portable, compressed `.zip` (backup, or moving to another machine). Body: `{path, include_hmm?}`. `path` must end… |
 | `export-primers` | W | Write primers to a CSV order sheet. Body: `{path, format?: "generic"\|"idt"\|"plate", collection?, ids?, names?, scale?, purification?}`. |
+| `export-region` | R | Extract an arbitrary region as FASTA, GenBank or protein (issue #29). Body: `{start, end, kind?: "nt"\|"protein"\|"genbank", name?, entry?,… |
 | `features` | R | List features on the loaded record (idx, label, type, start, end, strand). |
 | `fetch` | W | Fetch a GenBank record from NCBI by accession and load it into the canvas. Body: `{accession, force?}`. |
 | `find-feature` | R | Find features on the LOADED plasmid by NAME — forgiving of case, spacing, hyphens and Greek letters (`lacZ alpha` finds `LacZ-α`), best match… |
@@ -226,6 +228,7 @@ Regenerate with `python3 scripts/gen_agent_endpoint_index.py`.
 | `patent-search` | R | Search patents. Body: `{query, max_hits?}`. |
 | `pcr-program` | R | A thermocycler program for one PCR. Body: `{product_bp, primer_tms?: [float, ...], primers?: [name\|id, ...], polymerase?: "q5"\|"phusion"\|"taq",… |
 | `plan-chromosome-segments` | R | Cut a long target into orderable, assemblable segments and prove the junctions are unambiguous — the design half of chromosome-scale work. Body:… |
+| `plan-gateway` | R | Plan + validate a Gateway BP or LR reaction (issue #18). Body: `{reaction: "BP"\|"LR", molecules: [m1, m2]}` where each `m` is either `{name,… |
 | `plan-residue-edit` | R | What changing one residue of an annotated CDS would do — WITHOUT doing it. |
 | `plasmid-overview` | R | One call for a first look at the LOADED plasmid: name, length, topology, unsaved state, its features, and every enzyme that cuts it exactly ONCE… |
 | `plasmidsaurus-items` | R | List your Plasmidsaurus items (sequencing orders), most-recent first, over the official OAuth2 REST API. Read-only; no body. |
@@ -287,6 +290,7 @@ Regenerate with `python3 scripts/gen_agent_endpoint_index.py`.
 | `simulate-gel` | R | Render an in-silico agarose gel. Body: `{lanes: [{name?, source, detail?}, ...], agarose_pct?: float = 1.0, template_seq?: str = "",… |
 | `simulate-gibson` | R | Dry-run a Gibson assembly without saving. Body: `{fragments: [{name, sequence, features?}, ...], min_overlap?: int = 15, circular?: bool = true}`. |
 | `simulate-golden-gate` | R | Dry-run a Golden Gate / MoClo (Type IIS) one-pot assembly. Body: `{parts: [seq, …], vector, enzyme?="BsaI", part_circular?: [bool, …]}`. |
+| `simulate-infusion` | R | Simulate an In-Fusion join of a linearized vector + tailed amplicon (issue #18). Body: `{vector, amplicon, homology_bp?: int = 15}`. |
 | `simulate-pcr` | R | Run an in-silico PCR. Body: `{template_seq, fwd_primer, rev_primer, circular?: bool = true, max_amplicon?: int = 20000}`. Natural-guess aliases… |
 | `simulate-traditional-cloning` | R | Dry-run a traditional restriction-cloning reaction: digest a vector and an insert with the chosen enzymes, then ligate. Body: `{vector_seq,… |
 | `span-contains` | R | Circular-aware containment: does a span contain a base or another span, on a molecule where either may cross the origin? |

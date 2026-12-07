@@ -215,11 +215,19 @@ class TestPrivateNameAllowedSpans:
         assert "Clean" in capsys.readouterr().out
 
     def test_real_allowlist_entries_are_too_long_to_blanket_suppress(
-            self, release_mod, monkeypatch):
+            self, release_mod):
         """Structural guard on the REAL set. A short entry (`a`, `-`) would
         suppress matches across unrelated text; every entry must be a
-        specific, identifiable public string."""
-        monkeypatch.undo()
+        specific, identifiable public string.
+
+        No `monkeypatch.undo()`: this test never patches the allowlist (the
+        two tests that do are separate methods with their own monkeypatch,
+        and `release_mod` is a fresh module load per test), so the only
+        thing an undo reverted here was conftest's `_protect_user_data`
+        data-dir sandbox — pointing every data path at the user's REAL
+        library mid-test for no benefit at all. See
+        `test_save_safety.py::test_no_test_undoes_the_shared_monkeypatch`.
+        """
         for span in release_mod._PRIVATE_NAME_ALLOWED_SPANS:
             assert span == span.lower(), f"{span!r} must be lowercase"
             assert len(span) >= 6, f"{span!r} is too short to be specific"

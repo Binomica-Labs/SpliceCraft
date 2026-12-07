@@ -41,7 +41,11 @@ if TYPE_CHECKING:  # annotation-only; the real Bio import is lazy, inside the fn
 
 import splicecraft_state as _state
 from splicecraft_biology import (
-    _apply_local_parts, _clip_spans,
+    # `_clip_spans` was dropped 2026-12-06: `_gibson_shift_features` was its
+    # only caller here and it now maps exons with util's
+    # `_wrap_spans_onto_circle` instead — clipping them at the product origin
+    # was the [INV-237] exon-loss bug.
+    _apply_local_parts,
     _digest_with_enzymes, _enzyme_cuts, _enzyme_signature, _feat_len,
     _forbidden_hit_set, _fragments_from_cuts,
     _iupac_pattern, _rc, _scan_restriction_sites, _slice_circular,
@@ -67,6 +71,7 @@ from splicecraft_record import _gb_text_to_record, _normalize_primer_seq
 from splicecraft_util import (   # L0
     _coerce_feature_strand, _feat_bounds, _feat_dict_set_spans,
     _feat_dict_spans, _feature_location_for_dict, _record_is_circular,
+    _wrap_spans_onto_circle,
 )
 
 
@@ -403,6 +408,21 @@ _GIBSON_MIN_OVERLAP_BP = 15
 _GIBSON_MAX_OVERLAP_BP = 200   # cap the suffix/prefix probe; longer is
                                 # unrealistic for Gibson primer tails
 
+# The lowest overlap any CALLER may ask the simulator to accept. Distinct
+# from `_GIBSON_MIN_OVERLAP_BP`, which is the DEFAULT: this is the floor
+# under the knob.
+#
+# The agent endpoint has enforced 10 since the 2026-05-27 audit, which found
+# that `min_overlap=1` let a chain of four fragments that merely all end in
+# `A` and start with `A` "assemble" into junk. The GUI's own
+# `GibsonAssemblyPane._min_overlap()` went on flooring at 1, so the same junk
+# assembly stayed reachable from the Gibson pane for six months while the
+# agent refused it — found by the 2026-11-27 audit, measured: four such
+# fragments at `min_overlap=1` return `success: True`, a 124 bp product and
+# `overlaps: [1, 1, 1, 1]`. One constant now serves both doors, so the next
+# change to the floor cannot move only one of them.
+_GIBSON_ASSEMBLY_MIN_FLOOR = 10
+
 # How far past `min_overlap` a MEASURED match may run before the designer says
 # so. The simulator collapses the whole measured overlap, so every base past the
 # design comes off the downstream fragment's 5' end — fine when it IS the
@@ -432,8 +452,15 @@ def _gibson_overlap_len(a_seq: str, b_seq: str, *,
                           max_overlap: int = _GIBSON_MAX_OVERLAP_BP,
                           ) -> int:
     """Length of the longest exact-match overlap between `a_seq`'s 3'
-    end and `b_seq`'s 5' end, in `[min_overlap, max_overlap]`.
+    end and `b_seq`'s 5' end, at least `min_overlap` bp.
     Returns 0 if no overlap of at least `min_overlap` bp matches.
+
+    ``max_overlap`` bounds the DESCENDING PROBE, not the answer: a shared
+    arm longer than it is still reported at its true length, found by the
+    seed-anchored search below. It has to be, because the product builder
+    collapses exactly the length reported here — truncating a 300 bp shared
+    arm to the 200 bp cap left the other 100 bp DUPLICATED in the product
+    (audit 2026-12-06).
 
     Comparison is case-insensitive. Bigger overlap preferred —
     biologically, the homology arm the user designed is the longest
@@ -459,6 +486,44 @@ def _gibson_overlap_len(a_seq: str, b_seq: str, *,
     max_check = min(max_overlap, len(a), len(b))
     if not full_match_safe:
         max_check = min(max_check, len(a) - 1)
+    # Seed-anchored search FIRST, and unconditionally. The descending loop
+    # below is capped at `max_overlap`, and that cap is a PROBE limit rather
+    # than a biological one: when the designed arm is longer than the cap, no
+    # k <= cap can match, because the cap-length suffix of `a` is an INTERIOR
+    # window of the arm and not its prefix — turning "overlap too long to
+    # probe" into "there is no overlap". Audit 2026-12-06 found two faults in
+    # running this second and conditionally:
+    #   * the gate was `seed_len >= min_overlap` with `seed_len` capped at 32,
+    #     so the whole fallback was DEAD for any `min_overlap > 32` and a
+    #     250 bp exact homology arm came back as "no overlap"; and
+    #   * even when it did run it ran too LATE — a short accidental repeat
+    #     inside the cap (16 bp at the ends of that same 250 bp arm) was
+    #     returned by the loop first, so the junction collapsed 16 bp instead
+    #     of 250 and the product silently carried a 234 bp duplication.
+    # The gate was never needed for correctness: the seed is only an anchor
+    # and every candidate is verified in full right here. A smaller `idx`
+    # means a longer `k`, so the first verified hit is the longest overlap.
+    seed_len = min(32, len(b))
+    if seed_len > 0:
+        seed = b[:seed_len]
+        # Start past every offset that could only yield `k > len(b)`: the
+        # overlap can never be longer than `b` itself, so those positions
+        # are rejected anyway and scanning them is the one way this search
+        # degrades on a homopolymer (`a = "A" * 10000`, `b = "A" * 5000 + …`
+        # probed ~5,000 dead offsets before the first viable one).
+        idx = a.find(seed, max(0, len(a) - len(b)))
+        while idx != -1:
+            k = len(a) - idx
+            if (k <= len(b) and k >= min_overlap
+                    and (full_match_safe or k < len(a))
+                    and a[-k:] == b[:k]
+                    and _gibson_overlap_definite_bases(a[-k:]) >= min_overlap):
+                return k
+            idx = a.find(seed, idx + 1)
+    # Only now is "nothing within the cap" the final answer. This guard used
+    # to sit ABOVE the seed search, so a `min_overlap` larger than
+    # `max_overlap` (an In-Fusion design with 250 bp arms) returned 0 without
+    # ever reaching the one code path that could have found it.
     if max_check < min_overlap:
         return 0
     for k in range(max_check, min_overlap - 1, -1):
@@ -470,24 +535,6 @@ def _gibson_overlap_len(a_seq: str, b_seq: str, *,
             if _gibson_overlap_definite_bases(a[-k:]) < min_overlap:
                 break
             return k
-    # Nothing within the cap. The cap is a PROBE limit, not a biological one:
-    # when the designed arm is longer than it, no k <= cap can match (the
-    # cap-length suffix of `a` is an INTERIOR window of the arm, not its
-    # prefix), and the junction was rejected as "no overlap" — turning
-    # "overlap too long to probe" into "there is no overlap". Anchor on a
-    # seed from b's 5' end and verify the full suffix, longest first.
-    seed_len = min(32, len(b))
-    if seed_len >= min_overlap:
-        seed = b[:seed_len]
-        idx = a.find(seed)
-        while idx != -1:
-            k = len(a) - idx
-            if (k <= len(b) and k >= min_overlap
-                    and (full_match_safe or k < len(a))
-                    and a[-k:] == b[:k]
-                    and _gibson_overlap_definite_bases(a[-k:]) >= min_overlap):
-                return k
-            idx = a.find(seed, idx + 1)
     return 0
 
 
@@ -584,7 +631,16 @@ def _gibson_detect_overlaps(
         a_seq = a["sequence"]
         b_seq = b["sequence"]
         k = _gibson_overlap_len(a_seq, b_seq, min_overlap=min_overlap)
-        ok = k >= min_overlap
+        # `k > 0` as well as `k >= min_overlap`. `k == 0` is
+        # `_gibson_overlap_len`'s "no overlap found" answer, so at
+        # `min_overlap=0` the comparison alone read `0 >= 0` and called a
+        # junction between two unrelated fragments ok — reporting
+        # `success: True` with `overlaps: [0, 0]` for DNA sharing no
+        # homology at all (audit 2026-12-06). The engine stays deliberately
+        # permissive about how SHORT an overlap may be (that floor belongs
+        # to the callers — see `test_the_junk_chain_assembles_at_one_bp`);
+        # it must still refuse an overlap that does not exist.
+        ok = k > 0 and k >= min_overlap
         rc_hint = _gibson_rc_hint(a, b, min_overlap=min_overlap) if not ok else ""
         overlaps.append({
             "junction": i + 1,
@@ -862,16 +918,47 @@ def _gibson_shift_features(
                     except (TypeError, ValueError, IndexError, KeyError):
                         _sh = []
                         break
+                if circular and product_len > 0 and _sh:
+                    # The BOUNDS were mapped onto the circle above, so the
+                    # exons must take the same trip or they stop describing
+                    # the feature they belong to. They used to be CLIPPED to
+                    # `[0, product_len)` instead, which deleted every exon
+                    # past the wrap — and that hit twice: a feature crossing
+                    # the origin lost its tail exons (45 bp of exon came back
+                    # as 25), and a feature lying ENTIRELY in the wrap-around
+                    # region had its whole exon list clipped away and was
+                    # dropped, while an identical CONTIGUOUS feature over the
+                    # same span survived. [INV-237]
+                    _sh = _wrap_spans_onto_circle(_sh, product_len)
                 if new_e >= new_s:
                     if _apply_local_parts(_nf, _sh or None,
                                           new_s, new_e) is None:
+                        # Every exon fell outside the kept span, so what
+                        # remains is pure intron and must not wear the gene's
+                        # name (`_apply_local_parts`). Dropping it is right;
+                        # dropping it in SILENCE was not — an otherwise
+                        # identical CONTIGUOUS feature over the same span
+                        # survives, so the annotation disappeared only for
+                        # spliced input and nothing in the response said so.
+                        if warnings is not None:
+                            _lbl = str(feat.get("label") or feat.get("type")
+                                       or "feature")
+                            warnings.append(
+                                f"fragment {f_dict.get('name') or i + 1}: "
+                                f"dropped {_lbl!r} — the product keeps only "
+                                f"its intron bases, none of its exons, so "
+                                f"annotating it would call intron DNA coding")
                         continue
                 else:
-                    # Wrapped into the product's own origin: keep the exons
-                    # whole, expressed across the wrap, rather than clipping
-                    # them to an inverted span.
-                    _feat_dict_set_spans(
-                        _nf, _clip_spans(_sh, 0, product_len), product_len)
+                    # Wrapped into the product's own origin: the exons are
+                    # already expressed across the wrap (above), so write
+                    # them whole rather than clipping them to an inverted
+                    # span. Once `parts` collapses to a single span
+                    # `_feat_dict_set_spans` drops it, and ABSENT is the
+                    # contract for "contiguous" — which is how a spliced
+                    # gene crossing the origin came back with its own intron
+                    # annotated as coding.
+                    _feat_dict_set_spans(_nf, _sh, product_len)
                     _nf["start"], _nf["end"] = new_s, new_e
             else:
                 _nf.pop("parts", None)
@@ -1161,9 +1248,11 @@ def _gibson_record_from_result(result: dict, *, name: str) -> "SeqRecord | None"
 _INFUSION_HOMOLOGY_BP = 15
 
 # Below this a homology arm stops being specific enough to direct the join.
-# Not a measured threshold — a refusal floor, so it is named rather than
-# silently accepted.
-_INFUSION_MIN_HOMOLOGY_BP = 10
+# Not a measured threshold — a refusal floor. It is the SAME floor the
+# assembly simulator enforces (an overlap too short to be specific is too
+# short whichever kit is named on the tube), so it is defined once rather
+# than repeated here and left to drift.
+_INFUSION_MIN_HOMOLOGY_BP = _GIBSON_ASSEMBLY_MIN_FLOOR
 
 
 def _design_infusion_primers(
@@ -1201,6 +1290,11 @@ def _design_infusion_primers(
     vec = (vector_seq or "").upper()
     tpl = (insert_template or "").upper()
     try:
+        if isinstance(homology_bp, bool):
+            # `isinstance(True, int)` is True, so a stray bool otherwise
+            # reads as 1 bp and the refusal message says "1 bp" for
+            # `True` — the same bool trap `[INV-225]` records.
+            raise TypeError("bool is not a homology length")
         h = int(homology_bp)
     except (TypeError, ValueError):
         return {"error": "homology_bp must be an integer"}
@@ -1209,6 +1303,18 @@ def _design_infusion_primers(
                           f"join (minimum {_INFUSION_MIN_HOMOLOGY_BP} bp; "
                           f"In-Fusion HD specifies "
                           f"{_INFUSION_HOMOLOGY_BP})")}
+    if h >= _PRIMER_MAX_OLIGO_LEN:
+        # Each primer is `arm + binding region`, and `_binding_max_len`
+        # computes the binding as `_PRIMER_MAX_OLIGO_LEN - len(tail)`. An arm
+        # at or past the whole budget drives that negative, so the binding
+        # collapses to its floor and the designer returns an oligo hundreds
+        # of bases long that nobody can order — with nothing said (audit
+        # 2026-12-06). Refused with the number instead.
+        return {"error": (f"a {h} bp homology arm leaves no room to anneal: "
+                          f"each primer is the arm PLUS a binding region, and "
+                          f"the synthesis budget this module designs to is "
+                          f"{_PRIMER_MAX_OLIGO_LEN} nt. An arm that long is "
+                          f"made by synthesis, not carried on a PCR primer.")}
     if not vec:
         return {"error": "the linearized vector has no sequence"}
     if len(vec) < 2 * h:
@@ -1220,6 +1326,15 @@ def _design_infusion_primers(
                           f"homology arms")}
     if not tpl:
         return {"error": "the insert template has no sequence"}
+    # Range-check the region rather than letting it clamp. Audit
+    # 2026-11-27: `end=99999` on a 62 bp template silently produced
+    # `template[5:]` — the user asked for a region that does not exist and
+    # got a DIFFERENT one with no word said, the same silence class as
+    # issue #31. A wrap (`end < start`) stays legal: the insert template
+    # may itself be a plasmid.
+    if not (0 <= int(start) <= len(tpl)) or not (0 <= int(end) <= len(tpl)):
+        return {"error": (f"region [{start}, {end}) is outside the "
+                          f"{len(tpl)} bp insert template")}
     arm_5 = vec[-h:]
     arm_3 = vec[:h]
     # `_design_cloning_primers_raw` reverse-complements its `site_3` when it
@@ -1261,6 +1376,34 @@ def _simulate_infusion(
     ``method: "in-fusion"`` and ``engine: "gibson"`` so a reader can see which
     code actually ran rather than inferring it.
     """
+    # Validate the homology HERE too, not only in the designer. Audit
+    # 2026-11-27: `min_overlap=0` (or negative) made the Gibson engine
+    # accept every junction unconditionally, so an amplicon sharing NO
+    # homology with the vector came back `success: True` with a 186 bp
+    # product and `overlaps: [0, 0]` — a circle no enzyme would make,
+    # reported as a clean assembly. The agent endpoint only type-checked
+    # the value, so a client could reach it. This is the "`ok` beside a
+    # result that did nothing" shape `[INV-207]` removed elsewhere.
+    #
+    # Refused through `_gibson_failure` so the result SHAPE is identical
+    # to any other failed assembly — a caller reading `success` /
+    # `errors` needs no special case for this one.
+    try:
+        h = int(homology_bp)
+        if isinstance(homology_bp, bool):
+            raise TypeError("bool is not a homology length")
+    except (TypeError, ValueError):
+        return dict(_gibson_failure(True, [
+            f"homology_bp must be an integer, got "
+            f"{type(homology_bp).__name__}"]),
+            method="in-fusion", engine="gibson")
+    if h < _INFUSION_MIN_HOMOLOGY_BP:
+        return dict(_gibson_failure(True, [
+            f"homology of {h} bp is below the {_INFUSION_MIN_HOMOLOGY_BP} "
+            f"bp floor, so every junction would be accepted without "
+            f"checking it (In-Fusion HD specifies "
+            f"{_INFUSION_HOMOLOGY_BP} bp)"]),
+            method="in-fusion", engine="gibson", homology_bp=h)
     out = _simulate_gibson_assembly(
         [
             {"name": vector_name, "sequence": (vector_seq or "").upper(),
@@ -1268,13 +1411,13 @@ def _simulate_infusion(
             {"name": insert_name, "sequence": (amplicon_seq or "").upper(),
              "features": list(insert_features or [])},
         ],
-        min_overlap=int(homology_bp),
+        min_overlap=h,
         circular=True,
     )
     out = dict(out)
     out["method"] = "in-fusion"
     out["engine"] = "gibson"
-    out["homology_bp"] = int(homology_bp)
+    out["homology_bp"] = h
     return out
 
 
@@ -1316,7 +1459,21 @@ def _simulate_infusion(
 # structure here does not change when that happens; `product_seq` becomes
 # computable and `frame.certified` can become True.
 
-_GATEWAY_SITE_RE = re.compile(r"\batt([BPLR])\s*([12])\b", re.IGNORECASE)
+# ONE regex identifies an att site, numbers 1-5, and the number then decides
+# what it means: 1 and 2 are the two-site BP/LR reactions this planner models,
+# 3-5 are MultiSite Pro and are refused BY NAME (they fall outside a `[12]`
+# pattern, so a MultiSite construct used to arrive as "no annotated att
+# sites" — a request to annotate what was already annotated).
+#
+# Deliberately one regex and one identification pass, not two. Audit
+# 2026-12-06 (second pass): a separate MultiSite scan re-read raw `/note`
+# prose unconditionally and so reintroduced, two functions later, the exact
+# phantom-site bug `_gateway_tokens` had just been written to kill — a valid
+# two-site vector carrying `/note="Standard 2-site vector (not MultiSite
+# attL3/attL4)"` was refused as MultiSite. Identifying each feature ONCE
+# means a feature whose label says `attL1` is attL1 and its note is never
+# consulted at all.
+_GATEWAY_SITE_RE = re.compile(r"\batt([BPLR])\s*([1-5])\b", re.IGNORECASE)
 
 # BP: attB x attP -> attL (product) + attR (byproduct).
 # LR: attL x attR -> attB (product) + attP (byproduct).
@@ -1332,14 +1489,33 @@ _GATEWAY_REACTIONS: "dict[str, dict]" = {
 }
 
 
+def _gateway_tokens(text: object) -> "set[tuple[str, int]]":
+    """The DISTINCT att identities named in one piece of text.
+
+    A set, not the first match, because the COUNT is what separates a name
+    from prose: ``"attR1"`` names one site, ``"between attR1 and attR2"``
+    names two and is therefore a description of a neighbourhood rather than
+    an identity (audit 2026-12-06 — that exact `/note`, on the ccdB CDS it
+    belongs to, used to register a phantom attR1 site covering the whole
+    stuffer, and the phantom then outvoted the real annotation).
+    """
+    return {("att" + m.group(1).upper(), int(m.group(2)))
+            for m in _GATEWAY_SITE_RE.finditer(str(text or ""))}
+
+
 def _gateway_sites(features: "list[dict] | None") -> "list[dict]":
     """The annotated att sites on one molecule, in coordinate order.
 
-    Detected by ANNOTATION — the feature's label / note / standard_name —
-    never by sequence matching, because the sequences to match against are
-    not in the tree (see the block comment above). Each hit is
-    ``{kind, num, label, start, end, strand}`` with `kind` one of
-    attB/attP/attL/attR and `num` 1 or 2.
+    Detected by ANNOTATION — the feature's label / name / standard_name,
+    and `/note` only as a FALLBACK — never by sequence matching, because
+    the sequences to match against are not in the tree (see the block
+    comment above). Each hit is ``{kind, num, label, start, end, strand}``
+    with `kind` one of attB/attP/attL/attR and `num` 1 or 2.
+
+    The identity fields are read FIRST and `/note` only when they name
+    nothing, because a label is what a feature IS while a note may merely
+    MENTION a site — and a text naming two different att sites is dropped
+    rather than resolved to whichever matched first. See `_gateway_tokens`.
 
     A molecule with no annotated att sites yields ``[]``, and the caller
     turns that into an explicit refusal rather than a silent "no reaction":
@@ -1348,28 +1524,85 @@ def _gateway_sites(features: "list[dict] | None") -> "list[dict]":
     """
     out: "list[dict]" = []
     for f in (features or []):
-        if not isinstance(f, dict):
+        ident = _gateway_feature_ident(f)
+        if ident is None or ident[1] not in (1, 2):
             continue
-        text = " ".join(str(f.get(k) or "") for k in
-                        ("label", "name", "note", "standard_name", "type"))
-        m = _GATEWAY_SITE_RE.search(text)
-        if m is None:
-            continue
+        kind, num = ident
         try:
             start = int(f.get("start", 0))
             end = int(f.get("end", 0))
         except (TypeError, ValueError):
             continue
         out.append({
-            "kind":   "att" + m.group(1).upper(),
-            "num":    int(m.group(2)),
-            "label":  str(f.get("label") or f.get("name") or text.strip()),
+            "kind":   kind,
+            "num":    num,
+            "label":  str(f.get("label") or f.get("name")
+                          or f.get("standard_name") or f"{kind}{num}"),
             "start":  start,
             "end":    end,
-            "strand": -1 if f.get("strand") == -1 else 1,
+            # THE canonical dict-model strand coercer (util L0), not a local
+            # `== -1` test. Audit 2026-12-07: `-1 if f.get("strand") == -1
+            # else 1` reads the string `"-1"` — what `JSON.stringify` of a
+            # form field posts, and this endpoint takes raw user JSON — as
+            # FORWARD, so a reverse-complement-stored entry clone transferred
+            # its own backbone and the marker check then accused the user's
+            # correct annotation of being swapped. It also laundered strand
+            # 0 (arrowless, which the cloning simulators themselves emit)
+            # into +1, reporting an orientation the annotation never claimed.
+            # Same misread as issue #34, one subsystem over.
+            "strand": _coerce_feature_strand(f.get("strand")),
         })
     out.sort(key=lambda s: (s["start"], s["end"]))
     return out
+
+
+def _gateway_feature_ident(f, *, allow_note: bool = True,
+                           ) -> "tuple[str, int] | None":
+    """The ONE att identity a feature claims, or None.
+
+    Identity fields (`label` / `name` / `standard_name`) are read first and
+    `/note` only when they name nothing, because a label is what a feature
+    IS while a note may merely MENTION a site. A text naming two different
+    att sites is a description of a neighbourhood, not an identity, and
+    yields None. See the block comment on `_GATEWAY_SITE_RE`.
+
+    ``allow_note=False`` drops the `/note` fallback entirely — see
+    `_gateway_multisite_labels` for why that asymmetry is deliberate.
+    """
+    if not isinstance(f, dict):
+        return None
+    ident: "set[tuple[str, int]]" = set()
+    for k in ("label", "name", "standard_name"):
+        ident |= _gateway_tokens(f.get(k))
+    if len(ident) > 1:
+        return None                   # names two sites at once: ambiguous
+    if not ident:
+        if not allow_note:
+            return None
+        ident = _gateway_tokens(f.get("note"))
+        if len(ident) != 1:
+            return None               # 0 = not a site; 2+ = prose about some
+    return next(iter(ident))
+
+
+def _gateway_multisite_labels(features: "list[dict] | None") -> "list[str]":
+    """The MultiSite (att3/4/5) site names annotated on one molecule.
+
+    **Identity fields only — no `/note` fallback**, biased toward false
+    NEGATIVES on purpose, the same way `_fragment_has_backbone_marker` is.
+    The two directions cost different things: a missed MultiSite annotation
+    falls through to the ordinary 1/2 logic, which still has to find exactly
+    one site 1 and one site 2 to plan anything, whereas a false positive
+    REFUSES a valid two-site vector outright. An unlabelled feature whose
+    note merely says "not a MultiSite attL3 vector" is prose, and real
+    MultiSite att sites are labelled, not described.
+    """
+    found = set()
+    for f in (features or []):
+        ident = _gateway_feature_ident(f, allow_note=False)
+        if ident is not None and ident[1] in (3, 4, 5):
+            found.add(f"{ident[0]}{ident[1]}")
+    return sorted(found)
 
 
 def _gateway_role_of(sites: "list[dict]") -> "str | None":
@@ -1387,25 +1620,127 @@ def _gateway_role_of(sites: "list[dict]") -> "str | None":
     return kinds.pop()
 
 
-def _gateway_cassette_span(sites: "list[dict]", total: int,
-                            ) -> "tuple[int, int] | None":
-    """The span BETWEEN the two att sites — what a reaction transfers.
+def _gateway_sites_overlap(s1: dict, s2: dict, total: int) -> bool:
+    """Do two att site spans share a base? Wrap-aware on both sides."""
+    def _parts(s):
+        a, b = int(s["start"]), int(s["end"])
+        if total > 0 and b < a:          # the site itself crosses bp 0
+            return [(a, total), (0, b)]
+        return [(a, b)]
+    return any(a1 < b2 and a2 < b1
+               for a1, b1 in _parts(s1) for a2, b2 in _parts(s2))
 
-    Takes the region from the end of site 1 to the start of site 2 in
-    coordinate order. Returns None unless there are exactly two sites
-    numbered 1 and 2.
+
+def _gateway_cassette_span(sites: "list[dict]", total: int, *,
+                           circular: bool,
+                           ) -> "tuple[tuple[int, int, bool] | None, str]":
+    """The span the reaction transfers, traversed from site **1 to site 2**.
+
+    Returns ``((start, end, wraps_origin), "")`` or ``(None, reason)``.
+
+    The traversal direction comes from the site NUMBERING, never from
+    coordinate order. Audit 2026-12-06: this used to take
+    ``sites[0]["end"] .. sites[1]["start"]`` after a ``(start, end)`` sort,
+    which is the same span only while site 1 happens to sit at the lower
+    coordinate. On a circular destination vector whose ccdB stuffer crosses
+    bp 0 the sort puts attR2 first, and the planner then reported the 3,175 bp
+    AmpR/ori BACKBONE as the dropout and the 575 bp stuffer as the backbone —
+    `ok: True`, no warning, the two halves of the answer exchanged.
+
+    On a LINEAR molecule site 1 must precede site 2; a reversed product
+    (swapped PCR primers, `attB2 — insert — attB1`) is refused by name
+    rather than reported as a normal forward transfer.
     """
     if len(sites) != 2:
-        return None
-    if {s["num"] for s in sites} != {1, 2}:
-        return None
-    a, b = sites[0], sites[1]
-    inner_start, inner_end = int(a["end"]), int(b["start"])
-    if inner_end <= inner_start:
-        return None
-    if total and not (0 <= inner_start <= total and 0 <= inner_end <= total):
-        return None
-    return inner_start, inner_end
+        return None, "there must be exactly two att sites"
+    by_num = {int(s["num"]): s for s in sites}
+    if set(by_num) != {1, 2}:
+        return None, "the two att sites must be numbered 1 and 2"
+    # Bounds are checked UNCONDITIONALLY. Audit 2026-11-27: the guard was
+    # `if total and not (...)`, so a molecule with an empty sequence
+    # (total == 0) skipped it entirely and the planner reported a 300 bp
+    # cassette out of a record holding no DNA.
+    if total <= 0:
+        return None, "the molecule holds no DNA"
+    s1, s2 = by_num[1], by_num[2]
+    # EVERY edge of BOTH sites, not just the two that bound the cassette.
+    # Audit 2026-12-07: only the two INNER edges were range-checked, so
+    # site 1's start and site 2's end were free. An att site annotated at
+    # `9000..100` on a 4,000 bp vector therefore passed, and `_feat_len`
+    # read its span as NEGATIVE — which inflated `backbone_bp` to 7,875 and
+    # `product.bp_excluding_junctions` to 8,775 on a molecule 4,000 bp long,
+    # `ok: True`, no warning. A zero-length site is refused in the same pass:
+    # a real att site is 25-125 bp, `start == end` is a broken annotation,
+    # and the planner used to measure a confident cassette from its edge.
+    for s in (s1, s2):
+        a, b = int(s["start"]), int(s["end"])
+        if not (0 <= a <= total and 0 <= b <= total):
+            return None, (f"the {s['label']!r} annotation lies outside the "
+                          f"sequence — it spans {a}..{b} on a {total} bp "
+                          f"molecule")
+        if a == b:
+            return None, (f"the {s['label']!r} annotation is zero-length, so "
+                          f"it holds no DNA and cannot bound a cassette")
+    # BOTH sites on the minus strand means the molecule is STORED reverse-
+    # complemented, so the biological 1 -> 2 direction runs in DECREASING
+    # forward coordinates and the cassette is `site2.end .. site1.start`.
+    # Audit 2026-12-06 (second pass): the first cut of this fix reverse-
+    # complemented the cassette SEQUENCE for that case but left the
+    # traversal pointing forward, so a perfectly ordinary reverse-
+    # complemented pENTR returned its 2,160 bp KanR/ori BACKBONE as the
+    # cassette — and then the backbone-marker check below dutifully warned
+    # that the sites were swapped. A saved-flipped plasmid is routine, not
+    # exotic. Mixed strands keep the forward reading: on a real
+    # preset-annotated pDEST attR1 is -1 and attR2 is +1 (see the note in
+    # `_gateway_plan`), and that case is already correct forward.
+    flipped = (s1["strand"] == -1 and s2["strand"] == -1)
+    if flipped:
+        inner_start, inner_end = int(s2["end"]), int(s1["start"])
+    else:
+        inner_start, inner_end = int(s1["end"]), int(s2["start"])
+    # Checked BEFORE the arc below, because on a circle every pair of sites
+    # has a well-defined 1 -> 2 arc — including a pair that overlaps, whose
+    # arc is the long way round the molecule. Geometry alone would therefore
+    # hand back a confident cassette for two annotations sitting on top of
+    # each other.
+    if _gateway_sites_overlap(s1, s2, total):
+        return None, ("the two att sites OVERLAP, so there is no DNA "
+                      "between them to transfer")
+    if not circular:
+        if inner_end < inner_start:
+            return None, (
+                "site 2 lies UPSTREAM of site 1 on this linear molecule, so "
+                "the cassette would transfer reversed — on a PCR product "
+                "that is swapped primers, which is invisible at the bench "
+                "until the clone comes back backwards")
+        if inner_end == inner_start:
+            return None, "the two att sites abut, leaving nothing between them"
+        return (inner_start, inner_end, False), ""
+    # Circular: total == 0 as a position, so normalise both edges into
+    # [0, total) and let the 1 -> 2 arc wrap the origin when it needs to.
+    inner_start %= total
+    inner_end %= total
+    if inner_start == inner_end:
+        return None, "the two att sites abut, leaving nothing between them"
+    return (inner_start, inner_end, inner_end < inner_start), ""
+
+
+def _gateway_feat_in_arc(f: dict, start: int, end: int, total: int,
+                         wraps: bool) -> bool:
+    """Is feature ``f`` inside the arc ``[start, end)`` of a circular molecule?
+
+    Judged on the feature's wrap-aware MIDPOINT (sacred invariant #5), so a
+    feature that merely overlaps an att site is attributed to the side it
+    mostly lies on instead of to both.
+    """
+    if not isinstance(f, dict) or total <= 0:
+        return False
+    try:
+        fs, fe = int(f.get("start", 0)), int(f.get("end", 0))
+    except (TypeError, ValueError):
+        return False
+    mid = (fs + (((fe - fs) % total) // 2)) % total
+    return (mid >= start or mid < end) if wraps else (start <= mid < end)
 
 
 def _gateway_plan(reaction: str, mol_a: dict, mol_b: dict) -> dict:
@@ -1445,19 +1780,38 @@ def _gateway_plan(reaction: str, mol_a: dict, mol_b: dict) -> dict:
                     "errors": ["each molecule must be a dict with "
                                "name / sequence / features"]}
         seq = str(mol.get("sequence") or "").upper()
-        sites = _gateway_sites(mol.get("features"))
+        feats_raw = mol.get("features")
+        sites = _gateway_sites(feats_raw)
         mols.append({
             "name":     str(mol.get("name") or "molecule"),
             "sequence": seq,
             "total":    len(seq),
             "circular": bool(mol.get("circular", True)),
             "sites":    sites,
+            # Kept for the backbone-marker arc check below, which needs every
+            # feature and not just the att sites.
+            "features_raw": feats_raw if isinstance(feats_raw, list) else [],
+            "multisite": _gateway_multisite_labels(
+                feats_raw if isinstance(feats_raw, list) else []),
             "role":     _gateway_role_of(sites),
         })
 
     # ── Refusals that make the answer impossible ────────────────────────
     for m in mols:
-        if not m["sites"]:
+        if not m["sequence"]:
+            errors.append(
+                f"{m['name']!r} has no sequence — a reaction cannot be "
+                f"planned against a molecule with no DNA.")
+        elif m["multisite"]:
+            errors.append(
+                f"{m['name']!r} carries MultiSite att sites "
+                f"({', '.join(m['multisite'])}). This planner models the "
+                f"two-site BP and LR reactions only; a MultiSite Pro "
+                f"assembly joins three or more fragments in one reaction "
+                f"and its pairing rules are not implemented here. It is "
+                f"refused rather than planned as if the extra sites were "
+                f"not there.")
+        elif not m["sites"]:
             errors.append(
                 f"{m['name']!r} has no annotated att sites. This planner "
                 f"reads att sites from ANNOTATION, not from sequence — "
@@ -1521,46 +1875,84 @@ def _gateway_plan(reaction: str, mol_a: dict, mol_b: dict) -> dict:
             "product_site": f"{spec['product']}{num}",
         })
 
-    # Relative orientation of the two sites on each partner. Sites facing
-    # opposite ways recombine into an INVERSION rather than a transfer, so
-    # this is a warning with a named consequence, not a silent pass.
-    for m in (src, dst):
-        strands = {s["strand"] for s in m["sites"]}
-        if len(strands) > 1:
-            warnings.append(
-                f"the two att sites on {m['name']!r} are annotated on "
-                f"OPPOSITE strands. Sites facing opposite ways recombine "
-                f"into an inversion of the intervening DNA rather than "
-                f"transferring it — check the annotation before relying "
-                f"on this plan.")
+    # NOT CHECKED, deliberately: an intramolecular "inversion" verdict from
+    # the two sites' relative strands. Audit 2026-12-06 removed one. That is
+    # Cre/loxP reasoning — it needs two sites of the SAME specificity, and
+    # Gateway's whole point is that the 1 and 2 sites carry DIFFERENT overlap
+    # regions and therefore cannot recombine with each other. The warning was
+    # also inverted in practice: this tree's own `attR1 (Gateway)` and
+    # `attR2 (Gateway)` presets share a 110 bp P-arm prefix and are both
+    # stored P-arm -> B-arm, while a real destination vector reads
+    # attR1[B..P] - ccdB - attR2[P..B]. So annotating a CORRECT pDEST from
+    # the presets this planner's own error message tells you to import put
+    # attR1 on -1 and attR2 on +1 and warned about every one of them, while a
+    # broken tandem attR1(+)/attR2(+) vector passed with zero warnings.
+    # The strands are reported as data in `pairing` instead.
 
     # ── What moves, and what stays ──────────────────────────────────────
-    cas = _gateway_cassette_span(src["sites"], src["total"])
+    cas, why = _gateway_cassette_span(src["sites"], src["total"],
+                                      circular=src["circular"])
     if cas is None:
         return {"ok": False, "reaction": rxn, "warnings": warnings,
                 "errors": [
                     f"could not resolve the cassette between the two "
-                    f"{want_a} sites on {src['name']!r} — they may "
-                    f"overlap, be reversed, or span the origin, which this "
-                    f"planner does not model."]}
-    cas_start, cas_end = cas
-    cassette_bp = cas_end - cas_start
+                    f"{want_a} sites on {src['name']!r}: {why}."]}
+    cas_start, cas_end, cas_wraps = cas
+    cassette_bp = _feat_len(cas_start, cas_end, src["total"])
 
-    dst_inner = _gateway_cassette_span(dst["sites"], dst["total"])
+    dst_inner, why = _gateway_cassette_span(dst["sites"], dst["total"],
+                                            circular=dst["circular"])
     if dst_inner is None:
         return {"ok": False, "reaction": rxn, "warnings": warnings,
                 "errors": [
                     f"could not resolve the region between the two "
-                    f"{want_b} sites on {dst['name']!r}."]}
-    drop_start, drop_end = dst_inner
-    dropout_bp = drop_end - drop_start
+                    f"{want_b} sites on {dst['name']!r}: {why}."]}
+    drop_start, drop_end, drop_wraps = dst_inner
+    dropout_bp = _feat_len(drop_start, drop_end, dst["total"])
+    # Wrap-aware, because an att site that itself crosses bp 0 has
+    # `end < start` and a bare subtraction made this NEGATIVE, inflating
+    # `backbone_bp` past the molecule's own length.
     backbone_bp = max(0, dst["total"] - dropout_bp
-                      - sum(int(s["end"]) - int(s["start"])
-                            for s in dst["sites"]))
+                      - sum(_feat_len(int(s["start"]), int(s["end"]),
+                                      dst["total"]) for s in dst["sites"]))
+
+    # Which arc is the cassette is settled by the site NUMBERING above, never
+    # by size — "the smaller fragment is the payload" is the heuristic this
+    # tree refuses everywhere else. The groundable cross-check is the one
+    # `_check_acceptor_vector` uses: the arc carrying the origin / resistance
+    # marker is the BACKBONE, so finding that marker INSIDE the 1 -> 2 arc
+    # means the two sites are swapped or mis-annotated.
+    for m, span, wraps, what in ((src, (cas_start, cas_end), cas_wraps,
+                                  "cassette"),
+                                 (dst, (drop_start, drop_end), drop_wraps,
+                                  "dropout")):
+        if not m["circular"]:
+            continue
+        feats = [f for f in (m["features_raw"] or []) if isinstance(f, dict)]
+        inside = [f for f in feats
+                  if _gateway_feat_in_arc(f, span[0], span[1], m["total"],
+                                          wraps)]
+        outside = [f for f in feats if f not in inside]
+        if (_frag_carries_backbone_marker({"features": inside})
+                and not _frag_carries_backbone_marker({"features": outside})):
+            warnings.append(
+                f"the {what} resolved on {m['name']!r} — the arc from site 1 "
+                f"to site 2 — carries this molecule's origin / resistance "
+                f"marker, which belongs to the BACKBONE. The two att sites "
+                f"are most likely swapped or mis-annotated: check which is "
+                f"1 and which is 2 before relying on this plan.")
 
     # Reading frame of the cassette's own coding content. The junction's
     # contribution is unknowable here, so this is reported and NOT certified.
-    cassette_seq = src["sequence"][cas_start:cas_end]
+    cassette_seq = (_slice_circular(src["sequence"], cas_start, cas_end)
+                    if cas_wraps else src["sequence"][cas_start:cas_end])
+    # Both substrate sites on the minus strand means the molecule is STORED
+    # reverse-complemented relative to the att convention, so the cassette's
+    # sense strand is the reverse complement of the arc we just traversed.
+    # Without this, `cassette_starts_with_atg` read the wrong strand and
+    # answered False for a cassette that does start with ATG.
+    if src["sites"] and all(s["strand"] == -1 for s in src["sites"]):
+        cassette_seq = _rc(cassette_seq)
     frame = {
         "certified": False,
         "reason": ("the product att sites are hybrids whose length this "
@@ -1585,11 +1977,17 @@ def _gateway_plan(reaction: str, mol_a: dict, mol_b: dict) -> dict:
             "molecule": src["name"],
             "start": cas_start, "end": cas_end, "bp": cassette_bp,
             "start_1based": cas_start + 1, "end_1based": cas_end,
+            # Labelled, not hidden ([INV-215]): when the arc crosses bp 0,
+            # `end < start` and every consumer has to know that before it
+            # slices.
+            "wraps_origin": cas_wraps,
         },
         "backbone": {
             "molecule": dst["name"],
             "bp": backbone_bp,
             "dropout_bp": dropout_bp,
+            "dropout_start": drop_start, "dropout_end": drop_end,
+            "dropout_wraps_origin": drop_wraps,
             "note": (f"the {dropout_bp} bp between {want_b}1 and {want_b}2 "
                      f"on {dst['name']!r} is replaced by the cassette"),
         },

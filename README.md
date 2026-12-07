@@ -118,7 +118,21 @@ open? **File ▸ Annotate from library + presets** draws its markers, origin,
 promoters and polylinker for you, on both strands and across the origin, with
 a preview before anything lands and one **Ctrl+Z** to take it all back. Pasting
 a new one instead? **New plasmid ▸ Annotate from library** does the same as you
-create it. **Ctrl+F** finds a subsequence fuzzily on both strands; **Ctrl+C** on a CDS
+create it.
+
+**Picking which annotations to add, and removing ones you don't want.** The
+preview lists every match: **Space** ticks the row under the cursor, then
+**Apply ticked** adds only those — matching is by sequence, so it will
+sometimes offer a call that is correct but not how you annotate that region.
+**Apply all** always means all. To **remove an annotation without touching the
+DNA**, select the feature — click it on the map, or move the cursor onto its
+row in the **Features** sidebar on the right — and press **Delete**. The
+annotation goes, the bases stay, and **Ctrl+Z** puts it back. (With no feature
+selected, **Delete** opens the base-edit dialog instead, so you can never
+delete DNA by accident while aiming at a label.) **Enter** on a Features row
+opens the editor if you'd rather change a feature than drop it.
+
+**Ctrl+F** finds a subsequence fuzzily on both strands; **Ctrl+C** on a CDS
 copies the protein rather than the DNA. **Alt+Shift+R** flips the whole record
 end-for-end with every feature re-framed; **Alt+Shift+O** re-cuts a circular
 plasmid so the cursor becomes base 1 — a real, undoable edit, refused on a
@@ -137,8 +151,17 @@ every plasmid it anneals to with % identity, strand, and position; two add the
 amplicon length and the feature amplified, ranked ✓ / ⚠ / ~ / ✗, and the same
 pair check for what you pasted. Binding is judged on the 3′ end, so a 5′
 cloning tail lowers identity rather than vanishing. The library organises into
-collections with fuzzy search, and exports order-ready **CSV** — generic or the
-**IDT bulk-upload** template.
+collections with fuzzy search, and imports/exports order-ready **CSV** —
+generic or the **IDT bulk-upload** template.
+
+Tick primers in the library and press **Add to map** to draw them on the open
+plasmid. Where each one lands is worked out from the plasmid's own sequence
+rather than from whatever coordinates the primer was stored with, so an oligo
+imported from a spreadsheet — which has no coordinates and no orientation,
+because the same 20-mer is a forward primer on one plasmid and a reverse
+primer on the next — is placed by measuring both orientations and drawn facing
+the way it actually extends. One that anneals nowhere on this molecule is named
+and skipped rather than drawn somewhere wrong.
 
 ### Mutato
 
@@ -542,7 +565,7 @@ always-on context and loads the rest only when it fires.
 | Install methods               | [`docs/install.md`](docs/install.md)                                |
 | First five seconds with pUC19 | [`docs/getting-started.md`](docs/getting-started.md)                |
 | Full feature list             | [`docs/features.md`](docs/features.md)                              |
-| Keybindings + menus           | [`docs/keybindings.md`](docs/keybindings.md)                        |
+| Keybindings + menus           | [`docs/keybindings.md`](docs/keybindings.md) — **on macOS, Option is not Alt until you configure it** |
 | Data safety + backups         | [`docs/data-safety.md`](docs/data-safety.md)                        |
 | Agent API (HTTP)              | [`docs/agent-api.md`](docs/agent-api.md)                            |
 | CLI sidecar                   | [`docs/cli.md`](docs/cli.md)                                        |

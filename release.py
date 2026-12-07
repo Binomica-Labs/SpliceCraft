@@ -1532,6 +1532,18 @@ _LIBRARY_LEAK_STOPWORDS = {
     # replace, and each verified absent from the tracked tree first.
     "annotation", "alpha1", "arabidopsis", "monocot", "nanopore", "nicotiana",
     "omega1", "reference", "sample", "tabacum", "thaliana",
+    # 2026-12-06 ([INV-237]), one more ride-along, vetted the same way with a
+    # read-only script that prints verdicts and never a name: it sits in 4
+    # library names and ALL FOUR keep another distinctive 6+ char token, so
+    # those names stay detectable by this gate — unlike the 2026-10-31 batch,
+    # no compensating whole-name regex is needed. It is ordinary molecular
+    # biology vocabulary (54 occurrences in-tree) and genuinely cannot be
+    # written around: `dg_hybrid` is a FIELD NAME in `_rbs_strength`'s public
+    # output and in the `rbs-strength` endpoint's response, so renaming it
+    # would be an agent-API break under the V1_GATE promise, and "a product
+    # att site is a hybrid of the two substrate sites" is what a Gateway
+    # product IS.
+    "hybrid",
     "chloroplast", "chromosome", "circular", "cloning", "complete", "construct",
     "contig", "control", "default", "deleted", "digest", "domesticated",
     "downstream",

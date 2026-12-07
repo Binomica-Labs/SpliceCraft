@@ -2769,3 +2769,239 @@ def test_an_ambiguous_mismatched_primer_needs_its_stored_site():
     assert P._rederive_primer_binding(primer, 1, tmpl, n) is None
     assert P._primer_binding_for_map(primer, 1, tmpl, n, None) is None
     assert P._primer_binding_for_map(primer, 1, tmpl, n, 1020)[0] == 1024
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Issue #34 — an imported oligo has NO orientation, and assuming one
+# refused every reverse primer in the collection
+# ═══════════════════════════════════════════════════════════════════════════
+# `_import_primers_from_csv` stores `strand: None`, because an oligo ordered
+# from a spreadsheet has no template to be forward or reverse OF. Every
+# placement call site read that as "forward" (`int(strand or 1)`), and the
+# forward role only looks for the primer's own 3' suffix on the TOP strand —
+# so a reverse-orientation oligo was refused with "does not bind this
+# plasmid" although Ctrl+F and the Primer Check tab both found it, and the
+# forward half that DID place was drawn with no 5'→3' direction at all.
+
+def _unknown_strand_template(seed: int, n: int = 4000) -> str:
+    rng = random.Random(seed)
+    return "".join(rng.choice("ACGT") for _ in range(n))
+
+
+def test_an_imported_primer_stores_no_orientation(tmp_path):
+    """The contract the placement path has to honour: a CSV row carries a
+    sequence and nothing about which way it faces."""
+    csv = tmp_path / "order.csv"
+    csv.write_text("Name,Sequence\nP1,ACCTCTCCATCTGACCCAAG\n")
+    p = sc._import_primers_from_csv(str(csv))["primers"][0]
+    assert p["strand"] is None
+    assert p["pos_start"] is None and p["pos_end"] is None
+
+
+def test_unknown_orientation_is_resolved_by_measuring_both_roles():
+    """A reverse oligo whose strand is unknown lands on its own site, on the
+    minus strand — and so does a forward one, on the plus strand."""
+    import splicecraft_primer as P
+    rng = random.Random(34)
+    for _ in range(80):
+        tmpl = _unknown_strand_template(rng.randrange(10**6))
+        n = len(tmpl)
+        pos = rng.randint(100, n - 160)
+        L = rng.randint(18, 32)
+        fwd = tmpl[pos:pos + L]
+        rev = sc._rc(tmpl[pos:pos + L])
+        for unknown in (None, 0, "", "fwd", [1], 2.5):
+            assert P._primer_binding_with_strand(
+                fwd, unknown, tmpl, n, -1) == (pos, pos + L, 1)
+            assert P._primer_binding_with_strand(
+                rev, unknown, tmpl, n, -1) == (pos, pos + L, -1)
+
+
+def test_unknown_orientation_resolves_across_the_origin():
+    """Rotation-invariant: the resolved site tracks the molecule, and an
+    origin-spanning reverse oligo still comes back as one wrapped binding."""
+    import splicecraft_primer as P
+    tmpl = _unknown_strand_template(7)
+    n = len(tmpl)
+    span = tmpl[n - 10:] + tmpl[:10]
+    rev = sc._rc(span)
+    assert P._primer_binding_with_strand(rev, None, tmpl, n, -1,
+                                         circular=True) == (n - 10, 10, -1)
+    # The ends of a LINEAR molecule don't join, so nothing anneals across
+    # them — the same refusal the known-strand path makes.
+    assert P._primer_binding_with_strand(rev, None, tmpl, n, -1,
+                                         circular=False) is None
+    # Rotate the plasmid under the same oligo: the binding follows the bases.
+    for k in (1, 97, 2500):
+        rot = tmpl[k:] + tmpl[:k]
+        got = P._primer_binding_with_strand(rev, None, rot, n, -1,
+                                            circular=True)
+        assert got is not None and got[2] == -1
+        assert got[0] == (n - 10 - k) % n
+
+
+def test_a_known_strand_is_still_honoured_exactly():
+    """+1 / -1 means the caller already knows: one role is tried and the
+    answer is `_primer_binding_for_map`'s, unchanged. Every cloning path
+    passes a known strand, so none of them moves."""
+    import splicecraft_primer as P
+    rng = random.Random(99)
+    for _ in range(40):
+        tmpl = _unknown_strand_template(rng.randrange(10**6))
+        n = len(tmpl)
+        pos = rng.randint(100, n - 160)
+        rev = sc._rc(tmpl[pos:pos + 24])
+        # Declared forward, but it only anneals in the reverse role: refused,
+        # exactly as before. A wrong declaration is never silently corrected.
+        assert P._primer_binding_with_strand(rev, 1, tmpl, n, -1) is None
+        for strand in (1, -1):
+            for seq in (tmpl[pos:pos + 24], rev):
+                rb = P._primer_binding_for_map(seq, strand, tmpl, n, -1)
+                got = P._primer_binding_with_strand(seq, strand, tmpl, n, -1)
+                assert (got is None) == (rb is None)
+                if rb is not None:
+                    assert got == (rb[0], rb[1], strand)
+
+
+def test_resolving_a_role_never_invents_a_site():
+    """THE contract, and the reason trying a second role is safe: resolution
+    CHOOSES between the two roles' own answers and never synthesises one. So
+    whatever comes back, `_primer_binding_for_map` in that same role returns
+    exactly the same span — a mis-placed primer is catastrophic
+    ([[project_primer_design_catastrophic]]).
+
+    Asserted over foreign oligos rather than "a foreign oligo is always
+    refused", because it isn't: `_PRIMER_REBIND_MIN` is 12, so a 12 bp exact
+    3' anneal arises by coincidence about once per 400 random oligos on a
+    20 kb template (2·n·4⁻¹²·2 roles) — a real, if weak, priming site that
+    the single-role path has always reported too. What must never happen is
+    a footprint over bases the oligo does not anneal to."""
+    import splicecraft_primer as P
+    rng = random.Random(1234)
+    tmpl = _unknown_strand_template(5, 20000)
+    n = len(tmpl)
+    placed = 0
+    for _ in range(300):
+        junk = "".join(rng.choice("ACGT") for _ in range(rng.randint(15, 30)))
+        got = P._primer_binding_with_strand(junk, None, tmpl, n, -1)
+        if got is None:
+            continue
+        placed += 1
+        s, e, role = got
+        assert role in (1, -1)
+        assert P._primer_binding_for_map(junk, role, tmpl, n, -1) == (s, e)
+        # …and the bases under the footprint really do anneal to it, in one
+        # of the two shapes the placement engine is allowed to report: an
+        # exact 3'-anchored stretch, or — at full length — the designed-edit
+        # shape (<= 3 mismatches inside 3 adjacent bases, 3' base paired).
+        span = (e - s) if e > s else (n - s + e)
+        bound = (tmpl[s:e] if e > s else tmpl[s:] + tmpl[:e])
+        want = (junk[len(junk) - span:] if role == 1
+                else sc._rc(junk)[:span])
+        if bound != want:
+            assert span == len(junk), "a partial footprint must match exactly"
+            mm = [j for j in range(span) if bound[j] != want[j]]
+            assert len(mm) <= 3 and mm[-1] - mm[0] + 1 <= 3, mm
+            assert (span - len(mm)) / span >= 0.80
+            assert bound[-1 if role == 1 else 0] == want[-1 if role == 1
+                                                         else 0]
+    # Coincidence stays coincidence: nothing systematic started placing.
+    assert placed <= 6, f"{placed}/300 foreign oligos placed"
+
+
+def test_a_tie_between_the_two_roles_resolves_forward_and_deterministically():
+    """An oligo whose anchor AND its reverse complement both sit on the top
+    strand at the same length is a real tie. Forward wins — the same answer
+    every time, and the user can set the strand explicitly to override it."""
+    import splicecraft_primer as P
+    rng = random.Random(21)
+    pad = lambda k: "".join(rng.choice("ACGT") for _ in range(k))
+    site = pad(24)
+    tmpl = pad(400) + site + pad(600) + sc._rc(site) + pad(400)
+    n = len(tmpl)
+    got = P._primer_binding_with_strand(site, None, tmpl, n, -1)
+    assert got is not None and got[2] == 1 and got[0] == 400
+    assert all(P._primer_binding_with_strand(site, None, tmpl, n, -1) == got
+               for _ in range(5))
+    # A longer reverse-role anneal beats a shorter forward one: evidence,
+    # not a preference.
+    long_rev = pad(40)
+    tmpl2 = pad(300) + long_rev[:14] + pad(300) + sc._rc(long_rev) + pad(300)
+    got2 = P._primer_binding_with_strand(long_rev, None, tmpl2,
+                                         len(tmpl2), -1)
+    assert got2 is not None and got2[2] == -1
+
+
+class TestImportedPrimersReachTheMap:
+    """The acceptance test for issue #34, through the screen the reporter
+    used: tick an imported primer in the Primer library and press Add to
+    map. What lands must sit on the bases it anneals to AND point the way
+    it actually extends."""
+
+    def _rec(self, seq: str):
+        from Bio.Seq import Seq
+        from Bio.SeqRecord import SeqRecord
+        return SeqRecord(Seq(seq), id="pIMP", name="pIMP",
+                         annotations={"molecule_type": "DNA",
+                                      "topology": "circular"})
+
+    async def _add_to_map(self, pilot, app, seq, names):
+        app.push_screen(sc.PrimerDesignScreen(seq, [], "pIMP"))
+        await pilot.pause()
+        await pilot.pause(0.1)
+        screen = app.screen
+        primers = sc._load_primers()
+        screen._lib_selected = {i for i, p in enumerate(primers)
+                                if p.get("name") in names}
+        screen._add_selected_to_map(None)
+        await pilot.pause()
+        await pilot.pause(0.1)
+        return [f for f in app._current_record.features
+                if f.type == "primer_bind"]
+
+    async def test_a_reverse_oligo_lands_on_its_site_facing_backwards(
+            self, isolated_primers):
+        tmpl = _unknown_strand_template(34)
+        pos, L = 1200, 20
+        rev = sc._rc(tmpl[pos:pos + L])
+        # Exactly what the CSV importer writes: no coordinates, no strand.
+        sc._save_primers([{"name": "imported-rev", "sequence": rev,
+                           "primer_type": "imported", "source": "CSV import",
+                           "pos_start": None, "pos_end": None,
+                           "strand": None}])
+        app = sc.PlasmidApp()
+        async with app.run_test(size=TERMINAL_SIZE) as pilot:
+            await pilot.pause()
+            app._apply_snapshot(tmpl, 0, self._rec(tmpl))
+            await pilot.pause()
+            feats = await self._add_to_map(pilot, app, tmpl,
+                                           {"imported-rev"})
+            assert len(feats) == 1, "the reverse oligo was refused"
+            f = feats[0]
+            assert (int(f.location.start), int(f.location.end)) == (pos,
+                                                                    pos + L)
+            assert f.location.strand == -1
+            # The claim a primer_bind makes: these bases anneal to it.
+            assert str(f.extract(app._current_record.seq)).upper() == rev
+
+    async def test_an_imported_forward_oligo_is_not_drawn_arrowless(
+            self, isolated_primers):
+        """The second symptom of the same assumption: the forward half DID
+        place, with `strand=None` — a primer_bind with no direction, for a
+        molecule that has a 3' end."""
+        tmpl = _unknown_strand_template(34)
+        pos, L = 1200, 20
+        sc._save_primers([{"name": "imported-fwd",
+                           "sequence": tmpl[pos:pos + L],
+                           "primer_type": "imported", "source": "CSV import",
+                           "pos_start": None, "pos_end": None,
+                           "strand": None}])
+        app = sc.PlasmidApp()
+        async with app.run_test(size=TERMINAL_SIZE) as pilot:
+            await pilot.pause()
+            app._apply_snapshot(tmpl, 0, self._rec(tmpl))
+            await pilot.pause()
+            feats = await self._add_to_map(pilot, app, tmpl,
+                                           {"imported-fwd"})
+            assert len(feats) == 1
+            assert feats[0].location.strand == 1, "drawn without a direction"

@@ -14,6 +14,8 @@ Adds 2026-05-21 (post-v0.9.12). Covers:
     blanks canvas if empty.
 """
 
+import pytest
+
 import splicecraft as sc
 
 
@@ -467,3 +469,149 @@ class TestSavePrimerToLibraryFlow:
             app._save_primer_to_library_flow({"primer_seq": "   ", "label": "x"})
             await pilot.pause()
             assert len(app.screen_stack) == depth
+
+
+def _worker_body(method):
+    """The real function inside a Textual `@work` wrapper.
+
+    `functools.wraps` leaves it on `__wrapped__`; reading it through
+    `getattr` keeps the type checker happy about a plain FunctionType."""
+    body = getattr(method, "__wrapped__", None)
+    assert body is not None, f"{method!r} is not a @work-wrapped method"
+    return body
+
+
+class _WorkerHost:
+    """Minimal stand-in for the Screen a primer save worker lives on.
+
+    Only `.app` is touched by the worker bodies, and only on the
+    save-failure path — which must NOT fire here, so it asserts. The
+    worker body itself is the real thing (`@work`'s `__wrapped__`); the
+    mechanism under test is never stubbed, only the notify surface
+    ([[feedback_never_stub_the_mechanism_under_test]]).
+    """
+
+    class _App:
+        def call_from_thread(self, fn, *a, **k):
+            raise AssertionError(f"worker took its save-failure path: {a!r}")
+
+        def notify(self, *a, **k):
+            pass
+
+    app = _App()
+
+    def _refresh_library_table(self):
+        pass
+
+
+class TestPrimerWorkersSurviveRelaunch:
+    """[INV-237] `primers.json` is the live MIRROR of the active primer
+    collection, and the launch restore rewrites it FROM that collection.
+    So an off-thread worker that writes only the live file has its work
+    silently erased by the next relaunch.
+
+    Measured before the fix: the domesticator saved 20 designed primers,
+    toasted "Saved 20 primer(s) to 'Main'", and the relaunch restored 2
+    — all 20 destroyed. The mirror-dirty flag could not save it, because
+    nothing FAILED; the mirror write was never attempted.
+    """
+
+    @staticmethod
+    def _P(i, status="ordered"):
+        # Unique length ⇒ unique sequence ⇒ survives the dedupe-by-sequence.
+        return {"name": f"p{i}", "sequence": "ACGT" * 3 + "A" * i,
+                "status": status}
+
+    @staticmethod
+    def _relaunch():
+        """Cold caches + the startup mirror restore = what a relaunch does."""
+        sc._state._primers_cache = None
+        sc._state._primer_collections_cache = None
+        sc._restore_primers_from_active_primer_collection()
+        return sc._load_primers()
+
+    @staticmethod
+    def _collection_primers():
+        colls = sc._load_primer_collections()
+        main = next((c for c in colls if c.get("name") == "Main"), None)
+        return list((main or {}).get("primers") or [])
+
+    def _seed(self, n):
+        sc._save_primer_collections(
+            [{"name": "Main",
+              "primers": [self._P(i) for i in range(1, n + 1)]}])
+        sc._set_active_primer_collection_name("Main")
+        return self._relaunch()
+
+    def test_designed_primers_reach_the_collection_and_survive(self):
+        assert len(self._seed(2)) == 2
+        new_rows = [self._P(i) for i in range(10, 30)]       # 20 new designs
+        names = {r["name"] for r in new_rows}
+        entries = new_rows + [e for e in sc._load_primers()
+                              if e.get("name") not in names]
+        deduped = sc._dedupe_primers_by_sequence(entries)
+        sc._state._primers_cache = [dict(e) for e in deduped]  # UI thread
+        _worker_body(sc.DomesticatorModal._dom_primers_save_to_disk)(
+            _WorkerHost(), deduped)
+
+        assert len(sc._load_primers()) == 22, "live file"
+        # The collection is what the relaunch restores FROM.
+        assert len(self._collection_primers()) == 22, "active collection"
+        assert len(self._relaunch()) == 22, "primers lost on relaunch"
+
+    def test_status_cycle_survives_a_relaunch(self):
+        assert len(self._seed(3)) == 3
+        entries = sc._load_primers()
+        for e in entries:
+            e["status"] = "arrived"
+        deduped = sc._dedupe_primers_by_sequence(entries)
+        sc._state._primers_cache = [dict(e) for e in deduped]
+        _worker_body(sc.PrimerDesignScreen._primer_status_save_to_disk)(
+            _WorkerHost(), deduped)
+
+        assert [p["status"] for p in self._collection_primers()] == \
+            ["arrived"] * 3
+        assert [p["status"] for p in self._relaunch()] == ["arrived"] * 3
+
+    def test_both_workers_bodies_are_reachable(self):
+        """If Textual stops exposing `__wrapped__`, the two tests above
+        would error rather than pass vacuously — but make that explicit,
+        because the whole point is that the REAL body runs."""
+        for cls, fn in ((sc.DomesticatorModal, "_dom_primers_save_to_disk"),
+                        (sc.PrimerDesignScreen, "_primer_status_save_to_disk")):
+            assert hasattr(getattr(cls, fn), "__wrapped__"), f"{cls}.{fn}"
+
+    def test_a_failed_mirror_marks_dirty_so_the_relaunch_refuses(self):
+        """Hardening: the fix must COMPOSE with the dirty-mirror net. If the
+        collection write fails, `primers.json` is ahead of the collection, so
+        the launch restore must refuse rather than put the stale collection
+        back over it. Measured: 12 primers kept.
+
+        The patch is scoped with `MonkeyPatch.context()`, NOT undone —
+        `monkeypatch.undo()` would revert conftest's `_protect_user_data`
+        sandbox mid-test and point the data paths at the real data dir
+        (`test_save_safety::test_no_test_undoes_the_shared_monkeypatch`).
+        Writing this with `.undo()` first made the next line read 180 real
+        primers."""
+        import splicecraft_dataaccess as da
+        assert len(self._seed(2)) == 2
+
+        def _boom(*a, **k):
+            raise OSError("disk full")
+
+        entries = [self._P(i) for i in range(10, 20)] + sc._load_primers()
+        deduped = sc._dedupe_primers_by_sequence(entries)
+        host = _WorkerHost()
+        notified = []
+        host.app.call_from_thread = lambda *a, **k: notified.append(a)
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(da, "_save_primer_collections", _boom)
+            _worker_body(sc.DomesticatorModal._dom_primers_save_to_disk)(
+                host, deduped)
+
+        assert notified, "the worker must report the failure to the user"
+        assert len(sc._load_primers()) == 12, "the live write still landed"
+        assert sc._mirror_is_dirty("primers")
+        # The relaunch must now REFUSE to restore from the stale collection.
+        assert len(self._relaunch()) == 12, "the dirty mirror was overridden"
+        sc._clear_mirror_dirty("primers")

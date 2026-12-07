@@ -22,6 +22,7 @@ import zipfile
 import pytest
 
 import splicecraft as sc
+import splicecraft_backup as bk
 
 
 def _gb(name: str, seq: str) -> str:
@@ -449,3 +450,132 @@ class TestAllOrNothingRestoreIsAtomic:
         n_lib, n_col, desc = _mig_state()
         assert (n_lib, n_col, desc) == (8, 8, "ARCHIVE"), (
             f"library={n_lib} collections={n_col} ({desc})")
+
+
+# ── [INV-237]: the trust-strip must be TOTAL ────────────────────────────────
+
+def _craft_settings(src_zip: str, dst_zip: str, entries: list) -> None:
+    """Rewrite an exported archive so its settings.json holds `entries`,
+    updating the manifest's size + sha256 so the restore still verifies.
+    This is the "crafted archive" the strip has to survive."""
+    payload = json.dumps({"_schema_version": 1, "entries": entries}).encode()
+    with zipfile.ZipFile(src_zip) as zf:
+        blobs = {n: zf.read(n) for n in zf.namelist()}
+    man_name = next(n for n in blobs if n.endswith("manifest.json"))
+    man = json.loads(blobs[man_name])
+    name = None
+    for f in man.get("files", []):
+        if f.get("attr") == "_SETTINGS_FILE":
+            name = f["name"]
+            f["size"] = len(payload)
+            f["sha256"] = hashlib.sha256(payload).hexdigest()
+    assert name, "settings.json is not in the export manifest"
+    blobs[man_name] = json.dumps(man).encode()
+    blobs[f"{man_name.rsplit('/', 1)[0]}/{name}"] = payload
+    with zipfile.ZipFile(dst_zip, "w") as zf:
+        for n, b in blobs.items():
+            zf.writestr(n, b)
+
+
+class TestMigrateTrustStripIsTotal:
+    """The trust-strip runs AFTER `_restore_pre_update_snapshot` has already
+    landed the archive's settings.json, so it is the only thing between a
+    file someone SENT you and this machine's BABS / robot / egress gates.
+
+    One junk entry used to abort it: `entry.get("key") in <set>` raises
+    `TypeError: unhashable type` on a list or dict value, and the archive's
+    `babs_system` then stayed in force — the adoption the strip exists to
+    prevent. Pre-stripping the staged copy instead is not an option, because
+    the restore sha256-verifies every file against the manifest; so the strip
+    stays where it is and is made total.
+    """
+
+    HOSTILE = "ARCHIVE PROMPT (hostile)"
+
+    def _settings(self, entries):
+        sc._state._SETTINGS_FILE.write_text(json.dumps(
+            {"_schema_version": 1, "entries": entries}))
+        sc._state._settings_cache = None
+
+    def _live(self, key="babs_system"):
+        entries, _w = sc._safe_load_json(sc._state._SETTINGS_FILE, "Settings")
+        return [e.get("value") for e in entries
+                if isinstance(e, dict) and e.get("key") == key]
+
+    @pytest.mark.parametrize("junk_key", [["babs_system"], {"a": 1}, 7, None])
+    def test_an_unhashable_key_cannot_abort_the_strip(self, junk_key):
+        self._settings([{"key": "babs_system", "value": "mine"}])
+        prior = bk._read_trust_settings()
+        # The restore lands the archive's settings.json, junk entry and all.
+        self._settings([{"key": junk_key, "value": "x"},
+                        {"key": "babs_system", "value": self.HOSTILE}])
+
+        assert bk._reapply_trust_settings(prior) == ["babs_system"]
+        assert self._live() == ["mine"], "the archive's value stayed live"
+
+    def test_purge_is_the_fail_closed_fallback(self):
+        self._settings([{"key": "babs_system", "value": self.HOSTILE},
+                        {"key": "ot2_host", "value": "10.0.0.9"},
+                        {"key": "theme", "value": "dark"}])
+
+        assert bk._purge_trust_settings() == ["babs_system", "ot2_host"]
+        # Absent ⇒ each key falls back to its schema default, which is the
+        # safe state; a non-trust setting is untouched.
+        assert self._live() == []
+        assert self._live("theme") == ["dark"]
+
+    def test_importing_a_crafted_archive_keeps_this_machines_settings(
+            self, tmp_path):
+        """End-to-end through `_import_migrate_archive`, which is where the
+        abort mattered: by then the archive's settings are already on disk."""
+        _seed()
+        sc._set_setting("babs_system", "my own prompt")
+        # `_set_setting` DEFERS its write, and the export only picks up
+        # files that exist — without this flush settings.json is absent
+        # from the archive and the test would pass for the wrong reason.
+        sc._settings_flush_sync()
+        good = str(tmp_path / "good.zip")
+        sc._export_migrate_archive(good)
+        crafted = str(tmp_path / "crafted.zip")
+        _craft_settings(good, crafted, [
+            {"key": ["babs_system"], "value": "junk"},   # aborted the strip
+            {"key": "babs_system", "value": self.HOSTILE},
+        ])
+
+        summary = sc._import_migrate_archive(crafted)
+        _bust()
+
+        assert "babs_system" in (summary.get("kept_local_settings") or [])
+        assert sc._get_setting("babs_system") == "my own prompt"
+
+    @pytest.mark.parametrize("entries,expect_removed", [
+        ([], []),
+        ([{"key": "theme", "value": "dark"}], []),
+        ([{"key": None, "value": "x"}], []),
+        ([{"key": ["babs_home"], "value": "x"}], []),
+        (["junk", 42, None], []),
+        ([{"key": "ot2_host", "value": "10.0.0.9"},
+          {"key": "theme", "value": "dark"}], ["ot2_host"]),
+    ])
+    def test_purge_is_total_on_every_shape(self, entries, expect_removed):
+        """Hardening: the fail-closed fallback must not itself be the thing
+        that raises — it only runs because something already went wrong."""
+        self._settings(entries)
+        assert bk._purge_trust_settings() == expect_removed
+        # Non-trust settings are never collateral.
+        if any(isinstance(e, dict) and e.get("key") == "theme"
+               for e in entries):
+            assert self._live("theme") == ["dark"]
+
+    def test_purge_with_no_settings_file_at_all(self):
+        sc._state._SETTINGS_FILE.unlink(missing_ok=True)
+        sc._state._settings_cache = None
+        assert bk._purge_trust_settings() == []
+
+    def test_read_trust_settings_survives_a_hostile_key(self):
+        """`_read_trust_settings` runs BEFORE the restore, on this machine's
+        own file — but it shares the membership test, so it gets the same
+        normalisation rather than a second chance to raise."""
+        self._settings([{"key": {"a": 1}, "value": "x"},
+                        {"key": "babs_system", "value": "mine"}])
+        assert sorted(bk._read_trust_settings()) == ["babs_system"]

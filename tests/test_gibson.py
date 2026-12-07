@@ -551,22 +551,68 @@ class TestGibsonEdgeCases:
         # half at product[0:10] (F1[:10] = first half of `oh`).
         assert s == 60 and e == 10
 
-    def test_overlap_capped_at_max(self):
-        """Overlap detection caps at `max_overlap` even when a longer
-        exact match exists — bounds the worst-case probe so a
-        pathological repetitive sequence can't blow up runtime."""
-        # 300 bp arm followed by distinct bodies. Without the cap the
-        # whole arm could match; with max_overlap=200, capped to 200.
+    def test_max_overlap_bounds_the_probe_not_the_answer(self):
+        """`max_overlap` bounds the descending PROBE; the reported overlap
+        is still the true one.
+
+        This test used to assert the opposite — that a 300 bp shared arm
+        came back as 200 under the default cap. That truncation is not
+        conservative, it is wrong in the dangerous direction: the product
+        builder collapses exactly the length reported here, so reporting
+        200 for a 300 bp shared arm leaves the remaining 100 bp DUPLICATED
+        in the assembled product, silently (audit 2026-12-06). No
+        production caller overrides `max_overlap`, so every shared arm
+        longer than 200 bp went through that path.
+        """
         arm = "ACGTACGTAC" * 30   # 300 bp; non-self-identical caller
         a = "AAA" + arm           # 303 bp, arm at the 3' end
         b = arm + "TTT"           # 303 bp, arm at the 5' end
-        k = sc._gibson_overlap_len(a, b, min_overlap=15,
-                                     max_overlap=200)
-        assert k == 200
-        # With max raised, the full arm (300 bp) is detected.
-        k = sc._gibson_overlap_len(a, b, min_overlap=15,
-                                     max_overlap=400)
-        assert k == 300
+        for cap in (200, 400):
+            k = sc._gibson_overlap_len(a, b, min_overlap=15,
+                                         max_overlap=cap)
+            assert k == 300, f"cap={cap} reported {k}, true arm is 300"
+
+    def test_a_long_arm_is_found_above_the_seed_length(self):
+        """A 250 bp exact arm is detected for every `min_overlap`.
+
+        The seed-anchored search was gated on `seed_len >= min_overlap`
+        with `seed_len` capped at 32, so the whole long-arm path was dead
+        for `min_overlap > 32` and an exact 250 bp arm reported NO overlap
+        (audit 2026-12-06). `min_overlap=250` additionally exceeded the
+        default 200 bp probe cap.
+        """
+        import random
+        rng = random.Random(4242)
+        rnd = lambda n: "".join(rng.choice("ACGT") for _ in range(n))
+        arm = rnd(250)
+        a, b = rnd(400) + arm, arm + rnd(400)
+        for mo in (15, 32, 33, 40, 100, 250):
+            k = sc._gibson_overlap_len(a, b, min_overlap=mo)
+            assert k == 250, f"min_overlap={mo} reported {k}, true arm is 250"
+
+    def test_a_zero_overlap_is_never_ok(self):
+        """`min_overlap=0` must not turn "no overlap found" into a pass.
+
+        `ok` was `k >= min_overlap`, and `_gibson_overlap_len` answers 0 for
+        "nothing matched" — so at 0 the comparison read `0 >= 0` and two
+        unrelated fragments assembled with `success: True` and
+        `overlaps: [0, 0]`. The engine stays deliberately permissive about
+        how SHORT an overlap may be (see
+        `test_the_junk_chain_assembles_at_one_bp`); an overlap that does
+        not exist is a different thing.
+        """
+        # Built so NO overlap is possible at either junction, not merely
+        # unlikely: a ends in A and b starts with C, b ends in G and a
+        # starts with T, so even k=1 cannot match. (Two RANDOM 300-mers
+        # match at 1 bp a quarter of the time.)
+        a = "T" + "ACGT" * 74 + "A"
+        b = "C" + "TGCA" * 74 + "G"
+        r = sc._simulate_gibson_assembly(
+            [{"name": "A", "sequence": a}, {"name": "B", "sequence": b}],
+            min_overlap=0, circular=True)
+        assert r["success"] is False
+        assert [o["length"] for o in r["overlaps"]] == [0, 0]
+        assert all(o["ok"] is False for o in r["overlaps"])
 
     def test_self_overlap_capped_below_full_length(self):
         """The self-match cap (`len(a) - 1` when `a == b`) skips the
@@ -993,3 +1039,285 @@ def test_gibson_simulate_is_the_timed_operation(monkeypatch):
         min_overlap=15, circular=False)
     assert r["success"] is True
     assert ("op.timed", "op.gibson_simulate") in events
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Audit 2026-11-27 — the overlap floor must be the same at every door
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class TestOverlapFloorIsSharedAcrossDoors:
+    """The agent endpoint has refused `min_overlap < 10` since the
+    2026-05-27 audit, which found a chain of four fragments that merely all
+    end in `A` and start with `A` "assembling" into junk at 1 bp. The GUI's
+    `GibsonAssemblyPane._min_overlap()` went on clamping to 1, so the same
+    junk assembly stayed reachable from the Gibson pane for six months
+    while the other door refused it.
+
+    One constant now serves both, so the next change to the floor cannot
+    move only one of them.
+    """
+
+    @staticmethod
+    def _junk_chain():
+        return [{"name": f"f{i}", "sequence": "A" + base * 30 + "A",
+                 "features": []}
+                for i, base in enumerate("CGTC")]
+
+    def test_the_junk_chain_assembles_at_one_bp(self):
+        """The engine itself stays permissive — it is the callers that
+        bound the knob. Pinning this makes the floors' purpose explicit
+        rather than leaving the engine looking like the guard."""
+        r = sc._simulate_gibson_assembly(self._junk_chain(), min_overlap=1,
+                                          circular=True)
+        assert r["success"] is True
+        assert [o.get("length") for o in r["overlaps"]] == [1, 1, 1, 1]
+
+    def test_the_floor_refuses_it(self):
+        r = sc._simulate_gibson_assembly(
+            self._junk_chain(),
+            min_overlap=sc._GIBSON_ASSEMBLY_MIN_FLOOR, circular=True)
+        assert r["success"] is False
+
+    def test_the_ui_pane_clamps_to_the_shared_floor(self):
+        """Regression guard for the six-month gap: the pane's own resolver
+        must not return anything below the shared floor, whatever is typed
+        in the box."""
+        import inspect
+        src = inspect.getsource(sc.GibsonAssemblyPane._min_overlap)
+        assert "_GIBSON_ASSEMBLY_MIN_FLOOR" in src
+        assert "return 1" not in src
+
+    def test_the_agent_endpoint_uses_the_same_constant(self):
+        import inspect
+        fn, _w = sc._state._AGENT_HANDLERS["simulate-gibson"]
+        assert "_GIBSON_ASSEMBLY_MIN_FLOOR" in inspect.getsource(fn)
+
+    def test_infusion_shares_the_floor_rather_than_repeating_it(self):
+        assert sc._INFUSION_MIN_HOMOLOGY_BP == sc._GIBSON_ASSEMBLY_MIN_FLOOR
+
+    def test_the_floor_sits_below_the_default(self):
+        """A floor at or above the default would make the default
+        unreachable from below and the knob pointless."""
+        assert (sc._GIBSON_ASSEMBLY_MIN_FLOOR
+                < sc._GIBSON_MIN_OVERLAP_BP
+                <= sc._GIBSON_MAX_OVERLAP_BP)
+
+
+# ── [INV-237]: exons must take the same trip around the circle as bounds ────
+
+class TestGibsonWrappedExons:
+    """A Gibson product's features are mapped onto the product circle, but
+    their exon `parts` were CLIPPED to `[0, product_len)` instead of mapped.
+    Two consequences, both measured:
+
+      * a spliced gene crossing the product origin lost every exon past the
+        wrap — 45 bp of exon came back as 25 — and once `parts` collapses to
+        one span `_feat_dict_set_spans` drops it, so ABSENT (the contract for
+        "contiguous", [INV-221]) made the gene's own intron read as coding;
+      * a spliced feature lying ENTIRELY in the wrap-around region had its
+        whole exon list clipped away and was dropped, while an identical
+        CONTIGUOUS feature over the same span survived.
+    """
+
+    ARM = "GGATCCTTAACCGGTTACGT" * 2                      # 40 bp arm
+    MID = "ATGGCAGAAGCAAAAGGATTT"                         # 21 bp exon 1
+    INTRON = "GTAAGTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTAG"   # 48 bp
+    TAIL = "GAACGTCTGGATCTGAAAGCATGG"                     # 24 bp exon 2
+
+    def _chain(self, feats):
+        """Three fragments whose circular product is 289 bp, with fragment C
+        contributing a 20 bp trailing arm that IS fragment A's 5' arm — so
+        C-local coordinates past 129 land across the product's origin."""
+        a = self.ARM + "AAAACCCCGGGGTTTT" * 4 + "TTTTGGGGCCCCAAAA" * 2
+        b = a[-40:] + "CCCCGGGGTTTTAAAA" * 4
+        gene = self.MID + self.INTRON + self.TAIL
+        c = (b[-40:] + "GGTTAACCGGTTAACC" + gene[:len(gene) - 20]
+             + self.ARM[:20])
+        return ([{"name": "A", "sequence": a, "features": []},
+                 {"name": "B", "sequence": b, "features": []},
+                 {"name": "C", "sequence": c, "features": feats}], c)
+
+    @staticmethod
+    def _find(res, label):
+        return next((f for f in res.get("features") or []
+                     if f.get("label") == label), None)
+
+    def test_a_gene_crossing_the_product_origin_keeps_every_exon(self):
+        feats, c = self._chain([])
+        gene = self.MID + self.INTRON + self.TAIL
+        g0 = c.index(self.MID)
+        g1 = g0 + len(gene)
+        feats[2]["features"] = [{
+            "label": "spliced gene", "type": "CDS", "strand": 1,
+            "start": g0, "end": g1,
+            "parts": [[g0, g0 + len(self.MID)],
+                      [g0 + len(self.MID) + len(self.INTRON), g1]],
+        }]
+        res = sc._simulate_gibson_assembly(feats, circular=True)
+        assert res["success"], res.get("errors")
+        total = len(res["product_seq"])
+        f = self._find(res, "spliced gene")
+        assert f is not None, "the gene was dropped"
+        assert f["end"] < f["start"], "setup: it must cross the origin"
+        parts = f.get("parts")
+        assert parts, "parts vanished ⇒ the intron reads as coding"
+        exonic = sum(b - a for a, b in parts)
+        assert exonic == len(self.MID) + len(self.TAIL) == 45, parts
+        # Still SPLICED: exonic strictly under the traversal span.
+        assert exonic < sc._feat_len(f["start"], f["end"], total)
+        # Forward-traversal order kept — the descending step IS the wrap, and
+        # sorting it away would make this indistinguishable from an intron.
+        assert parts == [[216, 237], [285, 289], [0, 20]], parts
+
+    def test_a_gene_entirely_in_the_wrap_region_is_not_dropped(self):
+        """Its bounds come back mod product_len, so the exons must too —
+        clipped, they fell outside their own feature and it was dropped."""
+        feats, c = self._chain([])
+        feats[2]["features"] = [
+            {"label": "arm gene", "type": "CDS", "strand": 1,
+             "start": 131, "end": 147, "parts": [[131, 135], [143, 147]]},
+            {"label": "arm twin", "type": "misc_feature", "strand": 1,
+             "start": 131, "end": 147},
+        ]
+        res = sc._simulate_gibson_assembly(feats, circular=True)
+        assert res["success"], res.get("errors")
+        twin = self._find(res, "arm twin")
+        gene = self._find(res, "arm gene")
+        assert twin is not None, "setup: the contiguous twin should survive"
+        assert gene is not None, (
+            "the spliced feature was dropped while its contiguous twin "
+            "survived")
+        assert (gene["start"], gene["end"]) == (twin["start"], twin["end"])
+        assert gene.get("parts") == [[2, 6], [14, 18]], gene.get("parts")
+
+    def test_exons_outside_their_own_feature_are_dropped_WITH_a_warning(self):
+        """`gibson-assemble` is a WRITE endpoint taking caller-supplied
+        feature dicts, so `parts` need not sit inside `start`/`end`. Dropping
+        such a feature is right — annotating it would call non-exon DNA
+        coding — but it used to happen in silence."""
+        feats, _c = self._chain([{
+            "label": "bogus", "type": "CDS", "strand": 1,
+            "start": 60, "end": 80,
+            "parts": [[1000, 1010], [1020, 1030]],
+        }])
+        res = sc._simulate_gibson_assembly(feats, circular=True)
+        assert res["success"], res.get("errors")
+        assert self._find(res, "bogus") is None
+        assert any("bogus" in w for w in res.get("warnings") or []), \
+            res.get("warnings")
+
+
+    def test_a_minus_strand_spliced_gene_wraps_the_same_way(self):
+        """Exons live in FORWARD coordinates (sacred #2), so the strand must
+        not change how they wrap."""
+        feats, c = self._chain([])
+        gene = self.MID + self.INTRON + self.TAIL
+        g0, g1 = c.index(self.MID), c.index(self.MID) + len(gene)
+        parts = [[g0, g0 + len(self.MID)],
+                 [g0 + len(self.MID) + len(self.INTRON), g1]]
+        out = []
+        for strand in (1, -1):
+            feats[2]["features"] = [{
+                "label": "s", "type": "CDS", "strand": strand,
+                "start": g0, "end": g1, "parts": [list(p) for p in parts]}]
+            res = sc._simulate_gibson_assembly(feats, circular=True)
+            f = self._find(res, "s")
+            assert f is not None and f["strand"] == strand
+            out.append(f.get("parts"))
+        assert out[0] == out[1], "the strand changed the exon mapping"
+
+    def test_three_exons_keep_their_order_across_the_wrap(self):
+        feats, c = self._chain([])
+        gene = self.MID + self.INTRON + self.TAIL
+        g0, g1 = c.index(self.MID), c.index(self.MID) + len(gene)
+        mid = [g0 + len(self.MID) + 24, g0 + len(self.MID) + 30]
+        feats[2]["features"] = [{
+            "label": "t3", "type": "CDS", "strand": 1, "start": g0, "end": g1,
+            "parts": [[g0, g0 + len(self.MID)], mid,
+                      [g0 + len(self.MID) + len(self.INTRON), g1]]}]
+        res = sc._simulate_gibson_assembly(feats, circular=True)
+        parts = self._find(res, "t3").get("parts")
+        total = len(res["product_seq"])
+        assert parts and len(parts) == 4, parts          # last exon split
+        assert all(0 <= a < b <= total for a, b in parts), parts
+        # One descending step only: the single origin crossing.
+        drops = sum(1 for i in range(len(parts) - 1)
+                    if parts[i + 1][0] < parts[i][0])
+        assert drops == 1, parts
+
+    def test_a_linear_product_does_not_wrap_exons(self):
+        feats, c = self._chain([])
+        gene = self.MID + self.INTRON + self.TAIL
+        g0, g1 = c.index(self.MID), c.index(self.MID) + len(gene)
+        feats[2]["features"] = [{
+            "label": "lin", "type": "CDS", "strand": 1, "start": g0, "end": g1,
+            "parts": [[g0, g0 + len(self.MID)],
+                      [g0 + len(self.MID) + len(self.INTRON), g1]]}]
+        res = sc._simulate_gibson_assembly(feats, circular=False)
+        f = self._find(res, "lin")
+        parts = f.get("parts")
+        assert f["end"] > f["start"], "a linear product cannot wrap"
+        assert parts and len(parts) == 2, parts
+        assert all(0 <= a < b <= len(res["product_seq"]) for a, b in parts)
+
+    def test_a_single_span_parts_list_means_contiguous(self):
+        """ABSENT is the contract for "no introns" ([INV-221]), and one span
+        carries no intron information — so it must not survive as `parts`."""
+        feats, c = self._chain([])
+        g0 = c.index(self.MID)
+        feats[2]["features"] = [{
+            "label": "one", "type": "CDS", "strand": 1,
+            "start": g0, "end": g0 + len(self.MID),
+            "parts": [[g0, g0 + len(self.MID)]]}]
+        res = sc._simulate_gibson_assembly(feats, circular=True)
+        assert self._find(res, "one").get("parts") is None
+
+
+class TestWrapSpansOntoCircle:
+    """The helper itself — the circular counterpart of `_clip_spans`."""
+
+    def test_a_span_past_the_end_is_split_not_clipped(self):
+        assert sc._wrap_spans_onto_circle([[90, 110]], 100) == \
+            [[90, 100], [0, 10]]
+
+    def test_order_is_preserved_because_it_encodes_the_wrap(self):
+        assert sc._wrap_spans_onto_circle([[80, 90], [95, 105]], 100) == \
+            [[80, 90], [95, 100], [0, 5]]
+
+    def test_a_span_wholly_past_the_end_comes_back_rebased(self):
+        assert sc._wrap_spans_onto_circle([[110, 120]], 100) == [[10, 20]]
+
+    def test_a_span_lapping_the_circle_becomes_one_full_span(self):
+        assert sc._wrap_spans_onto_circle([[0, 250]], 100) == [[0, 100]]
+
+    def test_junk_and_empty_spans_are_skipped_not_raised(self):
+        assert sc._wrap_spans_onto_circle(
+            [[5, 5], ["x", 2], [3], None, [10, 20]], 100) == [[10, 20]]
+        assert sc._wrap_spans_onto_circle([[0, 10]], 0) == []
+
+    def test_a_span_ending_exactly_at_the_end_is_not_split(self):
+        assert sc._wrap_spans_onto_circle([[90, 100]], 100) == [[90, 100]]
+
+    def test_a_span_starting_exactly_at_the_end_rebases_to_zero(self):
+        assert sc._wrap_spans_onto_circle([[100, 110]], 100) == [[0, 10]]
+
+    def test_a_negative_coordinate_reduces_like_the_bounds_do(self):
+        """The bounds are mapped with `%`, which is positive for a negative
+        operand in Python; the exons must agree with them rather than invent
+        a second convention. Caller-supplied `parts` (the `gibson-assemble`
+        write endpoint) are the only way to get here."""
+        assert sc._wrap_spans_onto_circle([[-10, 5]], 100) == \
+            [[90, 100], [0, 5]]
+        assert sc._wrap_spans_onto_circle([[-20, -5]], 100) == [[80, 95]]
+
+    def test_a_one_base_circle_is_not_a_division_error(self):
+        assert sc._wrap_spans_onto_circle([[0, 5]], 1) == [[0, 1]]
+
+    def test_every_output_span_is_inside_the_circle(self):
+        """The property the consumers rely on, over the whole edge set."""
+        for spans, total in (([[90, 110]], 100), ([[1000, 1010]], 100),
+                             ([[-50, 60]], 100), ([[0, 250]], 100),
+                             ([[80, 90], [95, 105], [110, 115]], 100)):
+            out = sc._wrap_spans_onto_circle(spans, total)
+            assert out, (spans, total)
+            assert all(0 <= a < b <= total for a, b in out), (spans, out)

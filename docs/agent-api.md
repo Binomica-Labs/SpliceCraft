@@ -224,7 +224,7 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 
 ## Endpoint inventory
 
-~301 endpoints across:
+~307 endpoints across:
 
 - **Records** — `new-plasmid` (create from a raw sequence, the Ctrl+N
   flow; pass `parts: [[start, end], …]` on a feature to author a SPLICED
@@ -1277,7 +1277,10 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 - **RNA structure + RBS** — fold-rna (minimum-free-energy secondary
   structure: dot-bracket fold + ΔG in kcal/mol, pure-Python Turner-2004,
   no external dependency); cofold-rna (bound-state heterodimer ΔG of two
-  strands, e.g. a 16S anti-SD : mRNA hybrid); rbs-strength (relative
+  strands, e.g. a 16S anti-SD : mRNA hybrid — the INTER-strand energy:
+  binding requires at least one pair ACROSS the strands, and two strands
+  that cannot pair at all report `+4.10`, the duplex-initiation cost alone,
+  rather than one strand's own hairpin); rbs-strength (relative
   E. coli translation-initiation strength of a ribosome binding site —
   weighs SD:anti-SD match, 5'UTR occlusion, SD-to-start spacing, and the
   start codon; returns a RELATIVE ranking score, not an absolute rate);
@@ -1378,7 +1381,19 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   again, so re-running is a no-op rather than a second copy of everything.
   Its `transfers` list is capped at `max_transfers` (default 500) so a
   tandem-repeat sequence cannot return thousands of rows; `total_found` and
-  `truncated` report exactly what you are not being shown. `import-feature-preset`
+  `truncated` report exactly what you are not being shown.
+  **Applying a SUBSET** — `annotate-from-presets` and `transfer-annotations`
+  both take `select`, a list of 0-based indices into the `transfers` that same
+  call computes: the agent equivalent of ticking rows in the GUI preview
+  (issue #35). Matching is by sequence, so a match can be correct and still
+  not be how you annotate that region — dry-run, read `transfers`, then apply
+  with the indices you want. `select` is strict: an empty list, a non-integer,
+  a bool, a duplicate or an out-of-range index is a 400, never a quietly
+  dropped pick, and the response then also carries `selected_from` (the count
+  the narrowing ran against) so a list that moved between the preview and the
+  apply shows up in the answer instead of in the record. Omit `select` to
+  apply every match. `truncated` keeps describing the SCAN, not your
+  selection. `import-feature-preset`
   takes `name` OR `names`, never both, and collapses repeats so `count` always
   equals the number of entries the library gained.
 - **Primer collections** — list-primer-collections, create-primer-collection

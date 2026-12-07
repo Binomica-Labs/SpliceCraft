@@ -39,7 +39,20 @@ What you can do without leaving the terminal.
 - **Feature CRUD**: add / merge / split / delete / rename / recolor
   features; clipboard copies (top strand or reverse-complement bottom
   strand). Mouse-drag selects ranges; `Enter` highlights the smallest
-  feature enclosing the cursor.
+  feature enclosing the cursor. To **remove an annotation without
+  deleting its DNA**, select the feature — click it on the map, or move
+  the cursor onto its row in the **Features** sidebar — and press
+  `Delete`; `Ctrl+Z` restores it. With no feature selected, `Delete`
+  opens the base-edit dialog instead, so DNA can't be removed while
+  aiming at a label.
+- **Annotating from a library or the presets** previews every
+  sequence match before anything lands, and the preview is a
+  **picker**: `Space` ticks the row under the cursor and **Apply
+  ticked** adds only those, for the case where a match is correct but
+  not how you annotate that region. **Apply all** always means all, and
+  either way the whole batch reverses in one `Ctrl+Z`. Agents get the
+  same choice through `select` on `transfer-annotations` /
+  `annotate-from-presets`.
 - **Crash-recovery autosave** writes a 3-second-debounced `.gb`
   snapshot to the data dir; survivors surface on next launch.
 - **Orientation**: `Alt+Shift+R` flips the whole record (reverse

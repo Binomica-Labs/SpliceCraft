@@ -479,3 +479,74 @@ class TestExportSelectionAction:
         keys = {b.action for b in sc.PlasmidApp.BINDINGS
                 if hasattr(b, "action")}
         assert "export_selection" in keys
+
+
+class TestPlanGatewayEntryQualifiers:
+    """`_h_plan_gateway` folds `/note` + `/standard_name` back onto the map
+    rows for an `{entry}` molecule. Second pass 2026-12-06: it was keyed on
+    the SPAN alone."""
+
+    def test_a_colocated_feature_does_not_inherit_the_att_note(self, tmp_path):
+        """A `misc_feature` sharing coordinates with a `misc_recomb` got the
+        recombination site's `/note` stamped onto it too, so one annotated
+        attL1 was read as TWO and a valid plasmid was refused with
+        `found [1, 1, 2]`."""
+        body = "acgt" * 125
+        lines = [f"{i + 1:>9} {body[i:i + 60]}"
+                 for i in range(0, len(body), 60)]
+        gb = ("LOCUS       collide          500 bp    DNA     circular SYN "
+              "01-JAN-2026\nFEATURES             Location/Qualifiers\n"
+              "     misc_recomb     1..20\n"
+              '                     /note="attL1"\n'
+              "     misc_feature    1..20\n"
+              '                     /label="site_box"\n'
+              "     misc_recomb     321..340\n"
+              '                     /label="attL2"\n'
+              "ORIGIN\n" + "\n".join(lines) + "\n//\n")
+        sc._save_collections([{"name": "Default", "plasmids": [
+            {"name": "collide", "gb_text": gb}]}])
+        sc._state._collections_cache = None
+        sc._state._library_cache = None
+        dest = {"name": "pDEST", "sequence": "C" * 6000, "circular": True,
+                "features": [
+                    {"label": "attR1", "start": 0, "end": 125, "strand": 1,
+                     "type": "misc_recomb"},
+                    {"label": "attR2", "start": 1700, "end": 1825,
+                     "strand": 1, "type": "misc_recomb"}]}
+        out = _call("plan-gateway", {"reaction": "LR",
+                                     "molecules": [{"entry": "collide"},
+                                                   dest]})
+        body_out = out[0] if isinstance(out, tuple) else out
+        assert body_out.get("ok"), body_out.get("errors") or body_out
+
+
+async def test_a_hostile_feature_name_does_not_crash_the_export_dialog():
+    """`FastaExportModal`'s subtitle wraps the FEATURE NAME in literal square
+    brackets, and the `Label` holding it rendered with markup ON — so a
+    feature called `/b` raised `MarkupError` on mount and one called `red`
+    silently vanished into a colour tag (audit 2026-12-06, second pass).
+    Four call sites build that subtitle, two of them bracketing a feature
+    TYPE as well.
+    """
+    from textual.app import App
+    from textual.widgets import Label
+
+    class _Harness(App):
+        pass
+
+    app = _Harness()
+    async with app.run_test() as pilot:
+        app.push_screen(sc.FastaExportModal(
+            name="/b", sequence="MKVLA",
+            default_path="hostile.fa",
+            subtitle="[/b]  5 aa  (CDS annotation)"))
+        await pilot.pause()
+        scr = app.screen
+        assert isinstance(scr, sc.FastaExportModal), scr
+        # The subtitle must be carried VERBATIM, brackets and all.
+        subs = [w for w in scr.query(Label) if "5 aa" in str(w.render())]
+        assert subs, "subtitle label not found"
+        assert subs[0]._render_markup is False, (
+            "the subtitle Label renders with markup enabled again")
+        # Verbatim: the brackets survive instead of being eaten as a tag.
+        assert "[/b]" in str(subs[0].render())

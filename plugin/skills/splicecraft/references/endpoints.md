@@ -1,6 +1,6 @@
 # The endpoint surface, organised by job
 
-303 endpoints as of SpliceCraft 1.3.19. **`splicecraft-cli tools --json` is
+307 endpoints as of SpliceCraft 1.3.20. **`splicecraft-cli tools --json` is
 always authoritative** — this file helps you find the right name and warns you
 about the sharp edges; the endpoint's own `doc_full` is the contract.
 
@@ -57,7 +57,8 @@ twin takes the *same payload*.
 `add-current-to-library` `bulk-import-folder` `bulk-export-collection`
 `export-genbank` `export-fasta` `export-embl` `export-gff`
 `export-commercialsaas` `export-map-image` `export-migrate-archive`
-`apply-gff3` `import-feature-preset` `ingest-url` `read-url`
+`export-region` `apply-gff3` `import-feature-preset` `ingest-url` `read-url`
+`recover-qualifiers-from-dna`
 
 - **The fetch → save trap.** `fetch`, `load-file` and `new-plasmid` load for
   inspection/editing only; `saved` is always `false` to make that explicit. A
@@ -70,6 +71,13 @@ twin takes the *same payload*.
   overrides.
 - `apply-gff3` requires a GFF3 with **no** `##FASTA` section (that case is
   `load-file`).
+- `export-region` returns the TEXT of an arbitrary span (`nt` / `protein` /
+  `genbank`) and writes no file. For `protein`, **read `basis`**: it says
+  whether the frame came from a CDS annotation or from an assumed frame 1
+  forward, and `basis.trailing_partial_codon` counts bases dropped at the 3'
+  end. A feature clipped by the region boundary loses its `/translation` and
+  `/codon_start` and says so in a `/note` — the stored protein is not the
+  protein of a partial CDS.
 - `export-migrate-archive` has no inverse over the API by design — import
   replaces all data, the same risk class as a master wipe.
 
@@ -137,6 +145,13 @@ twin takes the *same payload*.
 - Both `transfer-annotations` and `annotate-from-presets` are **dry-run by
   default** (`{"apply": true}` to commit). Preset matching is **exact**, so an
   allelic variant won't be called — use `blast` for near-identical hits.
+- Both also take `select`: a list of 0-based indices into the `transfers` the
+  SAME call computes, to apply a SUBSET (matching is by sequence, so a call can
+  be correct but not wanted). Dry-run first, read `transfers`, then apply with
+  the indices you want. Strict — an empty list, a non-integer, a duplicate or
+  an out-of-range index is a 400, never a quietly dropped pick; the response
+  adds `selected_from`, the count the narrowing ran against, so a list that
+  moved under you is visible in the answer. Omit `select` to apply everything.
 - `apply-gff3` is **not** dry-run: it writes on the first call and returns
   `{ok, features_added}` with no `applied` field. See the commit-key table in
   SKILL.md §3 — the dry-run endpoints do not all take the same key.
@@ -227,6 +242,9 @@ Preview → commit: `simulate-golden-gate`→`golden-gate-assemble` ·
 `simulate-gibson`→`gibson-assemble` ·
 `simulate-traditional-cloning`→`traditional-clone`
 
+Homology-directed (In-Fusion) and recombinational (Gateway):
+`design-infusion-primers` `simulate-infusion` `plan-gateway`
+
 Pipeline: `design-gb-part` `design-synthesis-fragment` `domesticate-part`
 `domesticate-parts` `make-l0-part-from-fragment` `assemble-into-entry-vector`
 `classify-part` `auto-detect-entry-vectors` `check-acceptor-vector`
@@ -240,6 +258,20 @@ Entry vectors / grammars / parts bins: `list-entry-vectors` `get-entry-vector`
 `list-parts-bins` `create-parts-bin` `rename-parts-bin` `delete-parts-bin`
 `set-active-parts-bin` `get-active-parts-bin`
 
+- `simulate-infusion` is a Gibson product by another name and says so
+  (`engine: "gibson"`); `design-infusion-primers` takes the **already
+  linearized** vector, because where to open it is a design decision the
+  call cannot see.
+- `plan-gateway` is a PLANNER: it answers the reaction's STRUCTURE (roles,
+  cassette, dropout, backbone, byproduct) and emits **no product DNA**,
+  because a product att site is a hybrid whose arms this build does not
+  carry. `product.bp` is absent rather than estimated and `frame.certified`
+  is always `false`. It reads att sites from ANNOTATION only, refuses
+  MultiSite `att3`–`att5` by name, and warns when the arc from site 1 to
+  site 2 carries the origin / resistance marker — the signal that the two
+  sites are swapped. It does **not** report an intramolecular inversion
+  risk: the 1 and 2 sites carry different overlap regions and cannot
+  recombine with each other.
 - **Nothing is ever picked by fragment size.** `simulate-traditional-cloning`
   tries every (vector fragment × insert fragment × orientation) and returns all
   compatible products; a stacked-TU insert can outgrow its carrier vector, which
@@ -455,6 +487,9 @@ shifts, every feature keeps its coordinates, and it's undoable.
   not a transcription rate. `rbs-strength`'s `rel_strength` is relative-only.
 - `scan-terminators`: one record per hairpin (a scan reporting every register
   separately turns one hairpin into twenty "terminators").
+- `cofold-rna` answers the INTER-strand ΔG: a bound state needs at least one
+  pair across the two strands, so strands that cannot pair report `+4.10`
+  (duplex initiation alone), never one strand's own hairpin.
 - `design-rbs` runs ~80 fold/cofold evaluations and blocks for a few seconds.
 - `diff-plasmid` is rotation- and RC-aware and reports `inverted_segments`;
   `multi-align` is the batch form (≤20 targets).

@@ -52,7 +52,7 @@ from splicecraft_dataaccess import (_load_custom_labware, _load_protocol_collect
                                     _save_custom_labware, _save_protocol_collections)
 from splicecraft_backup import (_list_pre_update_snapshots)
 from splicecraft_biology import (_ENZYME_CUT_RANGE, _assemble_operon, _feat_len, _iupac_pattern, _rbs_design, _rbs_strength, _rc, _rna_cofold, _rna_fold, _seq_len, _span_full_lap_len, _span_in_span)
-from splicecraft_cloning import (_cloned_plasmid_regenerated_sites, _GIBSON_MAX_OVERLAP_BP, _GIBSON_MIN_OVERLAP_BP, _acceptor_vector_features, _excise_fragment_pair, _excise_pcr_insert, _scrub_gb_design, _simulate_gibson_assembly, _simulate_golden_gate, _simulate_traditional_cloning_multi, _enzyme_is_type_iis)
+from splicecraft_cloning import (_cloned_plasmid_regenerated_sites, _GIBSON_ASSEMBLY_MIN_FLOOR, _GIBSON_MAX_OVERLAP_BP, _GIBSON_MIN_OVERLAP_BP, _acceptor_vector_features, _excise_fragment_pair, _excise_pcr_insert, _scrub_gb_design, _simulate_gibson_assembly, _simulate_golden_gate, _simulate_traditional_cloning_multi, _enzyme_is_type_iis)
 from splicecraft_codon import (_CODON_RAMP_CODONS,
     _codon_validate_external_sites, _CODON_RARE_W, _codon_relative_adaptiveness, _CODON_GC3_HIGH, _CODON_GC3_LOW, _CODON_GC3_MIN_CODONS, _CODON_GC_WINDOW_DEFAULT, _CODON_GENETIC_CODE, _CODON_MODES, _CODON_REPEAT_RUN_DEFAULT, _CODON_SCRUB_MAX_CODONS, _codon_ambiguous_stops, _codon_cai, _codon_diversify, _codon_table_for, _codon_fetch_kazusa, _codon_fix_gc_window, _codon_fix_sites, _codon_fix_splice_sites, _CODON_SPLICE_MAX_REPORT, _codon_gc, _codon_gc3, _codon_gc_window_range, _codon_hazard_motifs, _codon_kmer_set, _codon_optimize, _codon_shared_runs, _codon_tables_add, _file_build_codon_table, _genome_build_codon_table)
 from splicecraft_splice import (_SPLICE_PAIR_FLOOR, _splice_model_summary,
@@ -466,6 +466,13 @@ _AGENT_ENTRY_PARAM_ENDPOINTS = frozenset({
     "get-sequence", "plasmid-overview", "features", "list-features",
     "get-feature", "find-feature", "list-restriction-sites", "find-orfs",
     "simulate-gel", "get-history", "check-acceptor-vector",
+    # `export-region` implements `entry` and its docstring documents it
+    # ("exactly as `get-sequence` does") — but it was missing here, so the
+    # dispatcher refused the parameter with a 400 before the handler ran
+    # (audit 2026-12-06). It stayed invisible because `test_region_export.py`
+    # calls the handlers directly instead of through `_agent_invoke`, which
+    # is the only layer that reads this set.
+    "export-region",
 })
 
 
@@ -7158,7 +7165,9 @@ def _h_simulate_gibson(app, payload):
     # starting with `A` would "assemble" into junk with a 1-bp
     # overlap. Real Gibson assemblies use 20-40 bp homology; 10 bp
     # is already permissive while refusing the obvious abuse.
-    _GIBSON_AGENT_MIN_FLOOR = 10
+    # Shared with `GibsonAssemblyPane._min_overlap()` since the 2026-11-27
+    # audit found the GUI still flooring at 1 while this door refused it.
+    _GIBSON_AGENT_MIN_FLOOR = _GIBSON_ASSEMBLY_MIN_FLOOR
     if not (_GIBSON_AGENT_MIN_FLOOR <= min_overlap <= _GIBSON_MAX_OVERLAP_BP):
         return ({"error": f"min_overlap out of range "
                   f"[{_GIBSON_AGENT_MIN_FLOOR}, "

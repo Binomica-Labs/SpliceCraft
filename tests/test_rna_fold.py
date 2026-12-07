@@ -113,8 +113,9 @@ class TestRnaApiHardening:
 class TestRnaCofold:
     """Bound-state heterodimer ΔG (`_rna_cofold`) — the 16S anti-SD tail
     hybridized to an mRNA window. Locked against a frozen ViennaRNA
-    RNAcofold reference (the binding / anti-SD cases where the constrained
-    bound state equals the unconstrained cofold MFE)."""
+    RNAcofold reference: all 40 cases BIND, which is why they could not
+    catch the no-inter-strand-pair defect — see
+    `TestCofoldRequiresAnInterStrandPair`."""
 
     def test_matches_frozen_vienna(self):
         bad = []
@@ -365,3 +366,130 @@ class TestAuditRegressions:
         for bad in (float("inf"), float("nan")):
             with pytest.raises(ValueError):
                 bio._assemble_operon([{"cds": "AUGAAAUACUAA", "target": bad}])
+
+
+class TestCofoldRequiresAnInterStrandPair:
+    """[INV-237] `cofold` minimised over the CONCATENATED strands, and that
+    minimum includes structures with NO inter-strand pair at all — so one
+    strand's own hairpin came back as a heterodimer ΔG with DuplexInit added
+    on top. Measured pre-fix, on three pairs that CANNOT hybridise: −2.80,
+    −3.00 and −8.00 kcal/mol, each exactly `fold(A) + 4.10`.
+
+    The contamination is invisible on most hairpins, which is why it lasted:
+    wherever a real duplex is more favourable than the hairpin it was
+    already winning the minimisation, so the number was right by accident.
+    Only a strand B with no pairing partner at all isolates the defect —
+    hence these cases. For the same reason the frozen RNAcofold reference
+    set could not catch it: every one of its 40 cases binds.
+
+    In `_rbs_strength` it was also a DOUBLE count: `ΔG_mRNA` already charges
+    the mRNA's own folding, separately and with the opposite sign.
+    """
+
+    DUPLEX_INIT = 4.10
+
+    # Strand B shares no pairing partner with strand A (B is all-A, and A
+    # contains no U), so not one inter-strand base pair is possible.
+    NO_PAIR_POSSIBLE = [
+        ("CCCCAAAAGGGG", "AAAAAAAAA"),
+        ("GGGGAAAACCCC", "AAAAAAAA"),
+        ("GGCGCGAAAACGCGCC", "AAAAAAAAAA"),   # pre-fix: -8.00 kcal/mol
+    ]
+
+    @pytest.mark.parametrize("a,b", NO_PAIR_POSSIBLE)
+    def test_setup_each_strand_a_really_does_fold_on_its_own(self, a, b):
+        """Guard the guard: if A stopped having a hairpin these cases would
+        pass for no reason."""
+        assert bio._rna_fold(a)[1] <= -2.0
+
+    @pytest.mark.parametrize("a,b", NO_PAIR_POSSIBLE)
+    def test_with_no_possible_pair_only_duplex_init_is_charged(self, a, b):
+        assert bio._rna_cofold(a, b) == pytest.approx(
+            self.DUPLEX_INIT, abs=_TOL)
+
+    @pytest.mark.parametrize("a,b", NO_PAIR_POSSIBLE)
+    def test_the_answer_is_never_favourable_without_a_pair(self, a, b):
+        """The general form of the invariant, independent of the constant:
+        two strands that cannot touch have no favourable bound state."""
+        assert bio._rna_cofold(a, b) > 0.0
+
+    def test_a_real_duplex_is_unchanged(self):
+        """The split must not cost a single centi-kcal on binding pairs —
+        `test_matches_frozen_vienna` covers all 40, this names one."""
+        assert bio._rna_cofold("AAAGGAGGUAAAAAUG", "ACCUCCUUA") == \
+            pytest.approx(-12.9, abs=_TOL)
+
+    def test_a_hairpin_is_still_allowed_alongside_a_real_duplex(self):
+        """Requiring a cross pair must not FORBID intra-strand structure —
+        that would be a different model (and a worse one). A strand that
+        both folds and binds still reports better than the duplex-init
+        floor."""
+        dg = bio._rna_cofold("GCUUCGGCG", "ACCUCCUUA")
+        assert dg < self.DUPLEX_INIT
+
+    def test_a_weak_real_pair_beats_a_strong_hairpin_in_the_report(self):
+        """The fix is not "forbid intra-strand structure", it is "require a
+        cross pair". `GGGGCUUCGCCCC` folds to −7.90 and shares only U·A with
+        an all-A partner, so the honest answer is that WEAK pair: +2.50.
+        Pre-fix it reported −5.50 — the hairpin, plus DuplexInit."""
+        assert bio._rna_fold("GGGGCUUCGCCCC")[1] < -7.0          # setup
+        assert bio._rna_cofold("GGGGCUUCGCCCC", "AAAAAAAAAA") == \
+            pytest.approx(2.5, abs=_TOL)
+
+
+class TestRbsNumbersAreUnchangedByTheCofoldSplit:
+    """Hardening for [INV-237]. The cofold split touches the hybridisation
+    term the RBS model and the operon tuner consume, so these FREEZE the
+    user-facing numbers. Measured identical before and after the split (and
+    on a pre-fix worktree) — every design the tuner considers has a real
+    SD duplex, so the split's blast radius is exactly the windows that do
+    not hybridise at all.
+
+    If a future energy change moves these, that is a real answer change for
+    anyone tuning an operon: update them deliberately and say why.
+    """
+
+    CDS = "AUGGCAGAAGCAAAAGGAUUUGAACGUCUGGAUCUGAAAGCAUGGUAAUAA"
+
+    def test_a_strong_sd_hybridises_at_the_frozen_value(self):
+        utr = "A" * 21 + "GGAGGU" + "A" * 6
+        r = bio._rbs_strength(utr + self.CDS, len(utr))
+        assert r["dg_hybrid"] == pytest.approx(-12.6, abs=_TOL)
+
+    def test_a_window_with_no_sd_is_now_unfavourable(self):
+        """The half that DID change, and the direction it changed in."""
+        utr = "A" * 24 + "CCC" + "A" * 6
+        r = bio._rbs_strength(utr + self.CDS, len(utr))
+        assert r["dg_hybrid"] > 0, "a window with no SD cannot bind"
+
+    def test_occlusion_is_charged_once_through_dg_mrna(self):
+        """A hairpin in the 5'UTR must weaken the RBS through `dg_mrna`, not
+        by contaminating `dg_hybrid` — double-counting it was the defect."""
+        sd = "GGAGGU" + "A" * 6
+        u_plain = "A" * 21 + sd
+        u_folded = "AAAGGGGCCCCAAAAA" + sd
+        plain = bio._rbs_strength(u_plain + self.CDS, len(u_plain))
+        folded = bio._rbs_strength(u_folded + self.CDS, len(u_folded))
+        assert folded["dg_hybrid"] == pytest.approx(
+            plain["dg_hybrid"], abs=_TOL), "the hairpin leaked into binding"
+        assert folded["dg_mrna"] < plain["dg_mrna"], "occlusion not charged"
+        assert folded["rel_strength"] < plain["rel_strength"]
+
+    @pytest.mark.parametrize("target,sd,spacing,got", [
+        (0.1, "ACAUA", 4, 0.103),
+        (1.0, "AGAGA", 6, 0.91),
+        (20.0, "GGAGGU", 4, 20.3),
+        (60.0, "UAAGGAGGU", 4, 62.52),
+    ])
+    def test_rbs_design_still_lands_on_its_targets(self, target, sd,
+                                                   spacing, got):
+        out = bio._rbs_design(self.CDS, target)
+        assert out["on_target"] is True
+        assert out["sd"] == sd
+        assert out["spacing"] == spacing
+        assert out["rel_strength"] == pytest.approx(got, rel=1e-3)
+
+    def test_the_achievable_range_is_unchanged(self):
+        out = bio._rbs_design(self.CDS, 1.0)
+        assert out["achievable_min"] == pytest.approx(0.08, abs=0.005)
+        assert out["achievable_max"] == pytest.approx(71.557, rel=1e-4)

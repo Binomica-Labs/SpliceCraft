@@ -14,6 +14,377 @@
 
 ---
 
+## [1.3.21] — 2026-12-07
+
+Seven user reports closed — five feature requests and two bug reports. Two of the
+requests turned out to be **already built and simply never closed** — which
+is its own lesson, recorded below.
+
+### New features
+
+- **Export a selected region** (`Ctrl+Shift+X`, or File ▸ *Export
+  selection*) — click an ORF or drag a selection and write out just that
+  piece: nucleotide as FASTA, nucleotide as GenBank *with the annotations*
+  clipped and rebased, or the protein translation as FASTA. Requested as
+  issue #29.
+
+  The translation says which frame it used, in the dialog *before* you pick
+  it and in the agent response after. When the selection is exactly an
+  annotated CDS it translates through that annotation — so a minus-strand
+  or intron-containing CDS comes out right, rather than reading the top
+  strand straight through an intron. Otherwise it reads frame 1 of the
+  forward strand and tells you so. A selection that is not a multiple of
+  three reports the trailing bases it dropped instead of quietly losing a
+  residue. A region export is always **linear**, because a piece cut out of
+  a plasmid is linear DNA.
+
+- **In-Fusion / homology-directed cloning** — design the insert primers for
+  an In-Fusion HD reaction (part of issue #18). Give it the already
+  linearized vector and the insert template; the primers come back carrying
+  the vector's own two ends as 15 bp homology arms, with the amplicon they
+  predict so you can run it straight back through the assembly and watch
+  the circle close rather than taking the design on trust.
+
+  Each arm is named in the result, because a reversed pair still assembles
+  perfectly — with the insert **backwards** — and nothing about the primers
+  themselves looks wrong. The simulation reuses the Gibson engine instead of
+  running a second copy of overlap detection, and says so.
+
+- **Gateway reaction planner** — validate a BP or LR reaction before you set
+  it up (the other half of issue #18). It infers which molecule plays which
+  role from their annotated att sites, checks the **1 ↔ 1 / 2 ↔ 2 pairing**
+  (a swapped pair is the classic Gateway failure and stays invisible until
+  the clone comes back wrong), and reports the cassette that transfers, the
+  dropout it replaces, the backbone that stays and the byproduct. If a
+  molecule's two sites are annotated on opposite strands it warns that those
+  recombine into an *inversion* rather than a transfer.
+
+  **It does not produce product DNA, on purpose.** A product att site is a
+  hybrid of the two substrate sites, and SpliceCraft only carries the attR1
+  and attR2 sequences; the others were not available from any properly
+  annotated public record, and every sequence shipped in this tool was
+  extracted from one rather than typed from memory. Inventing the junction
+  would look right on screen and be wrong at the bench. So the planner gives
+  you the exact figures it can (including product size *excluding* the two
+  junctions) and states plainly what it cannot size and why.
+
+### Already shipped — issues now closed
+
+- **Find an annotation** (`Ctrl+/`) searches features by name or type and
+  jumps the cursor to the hit. It has worked since **v0.7.9.0**, two weeks
+  after issue #6 was filed, but it was bound invisibly and documented only
+  in the in-app `?` help — never in the user docs. That is a fair part of
+  why it looked missing. It is now in `docs/features.md`.
+- **argparse for the CLI** landed in **v0.8.7**, six days after issue #11
+  was filed. `--help` is still hand-written rather than generated, which is
+  a deliberate choice for a CLI whose positional is either an accession or a
+  file path; everything else goes through argparse.
+
+### Fixes found while auditing the above
+
+- **An In-Fusion simulation with the homology set to 0 reported success for
+  an assembly that shares no homology at all** — a 186 bp "circle" with
+  zero-length junctions. The designer refused a homology that short; the
+  simulator checked nothing. Both now refuse below 10 bp.
+- **The Gibson pane accepted a 1 bp overlap.** Typing `1` into *Min overlap*
+  would "assemble" four fragments that merely all end in A and start with A
+  into a 124 bp product. The agent API has refused this since May; the
+  window in the Gibson pane did not. Both now share one floor.
+- **A Gateway plan could be reported for a molecule with no sequence** (a
+  300 bp cassette out of an empty record), and **an export region past the
+  end of the template silently became a different region**. Both refuse now.
+
+### Release blockers fixed
+
+These four were introduced by the work above and would each have
+stopped the release:
+
+- **The three new buttons in the Export-selection dialog had no tooltips**,
+  and **Export selection was reachable only by `Ctrl+Shift+X`** — a
+  combination that never fires on most terminals (it arrives as plain
+  `Ctrl+X`, i.e. Cut). `Alt+Shift+X` is now the primary shortcut, with
+  `Ctrl+Shift+X` kept as an alias where it does work.
+- **Babs's endpoint catalogue outgrew the space it is given**, so the local
+  model would have been shown a partial tool list — the exact failure that
+  used to make it answer with endpoints that don't exist. The listing is
+  more compact and complete again.
+- A test had been un-sandboxing the data directory mid-run.
+
+### Fixes from a second review pass
+
+- **The Gateway planner warned about an inversion on every correctly built
+  destination vector — and stayed silent on a broken one.** If you annotated
+  a real pDEST using SpliceCraft's own `attR1` / `attR2` presets, the two
+  sites land on opposite strands, and the planner called that an inversion
+  risk. It is not: the 1 and 2 att sites cannot recombine with each other.
+  Meanwhile a vector with both sites in true tandem — which *is* broken —
+  passed with no warning at all. The warning is gone, the strands are still
+  reported, and in its place the planner now checks the thing that can
+  actually be checked: if the region between site 1 and site 2 contains the
+  vector's own origin or resistance marker, the two sites are swapped, and
+  it says so.
+- **A Gateway plan on a vector whose stuffer crosses the origin swapped the
+  cassette and the backbone.** On a 4 kb destination vector with the ccdB
+  cassette running across base 1, the plan reported the 3,175 bp backbone as
+  the piece being replaced and the 575 bp stuffer as the piece kept — the
+  two halves of the answer exchanged, with no warning. The planner now
+  follows the site *numbering* rather than coordinate order, and flags when
+  a region crosses the origin.
+- **A PCR product with its primers swapped planned as a normal clone.**
+  `attB2 — insert — attB1` is a reversed amplicon; it now refuses by name
+  instead of reporting a forward transfer.
+- **A ccdB gene whose note mentioned "between attR1 and attR2" was read as
+  an att site.** A note that names two different sites is a description, not
+  a label, and is now ignored. Conversely, att sites recorded only in a
+  note were invisible when you referred to a library entry by name while
+  they worked fine when pasted in directly — the same plasmid gave two
+  different answers. Both doors now read the same fields. MultiSite vectors
+  (`att3`–`att5`) are refused by name instead of reported as unannotated.
+- **`export-region` rejected the `entry` parameter its own documentation
+  promised.** Asking for a region of a library entry by name returned an
+  error saying the endpoint doesn't take `entry`. It does now.
+- **Exporting a region that cut a gene in half kept the whole gene's
+  protein.** The exported GenBank record carried the full-length
+  `/translation` for a coding sequence the region had clipped, so another
+  tool reading that file saw a protein the DNA in it does not encode. The
+  stale translation and reading-frame offset are dropped and the clipping is
+  stated in a note. Related: the protein export's "bases dropped at the 3'
+  end" count always read 0 for an annotated gene, even when it wasn't.
+- **A 250 bp homology arm could come back as "no overlap".** Gibson and
+  In-Fusion overlap detection gave up on any homology arm longer than
+  32 bases when the minimum overlap was set above that, and a genuinely
+  shared 300 bp arm was truncated to 200 — which left the other 100 bases
+  **duplicated** in the assembled product. Long arms are now measured at
+  their real length.
+- **A Gibson assembly with the minimum overlap set to 0 reported success
+  for fragments sharing nothing.** Zero overlap is now never a pass.
+- **An impossibly long In-Fusion homology arm produced an unorderable
+  primer** instead of saying so, and a nonsensical melting temperature
+  returned a server error rather than a bad-request error.
+- **Feature labels containing square brackets could crash a dialog.** A
+  colour value scrubbed for safety was replaced with one the text renderer
+  cannot parse, so a label like `[red]` vanished and `/b` raised an error on
+  the export dialog. Also, exporting a protein selection reported its length
+  in `bp` rather than `aa`.
+
+### Fixes to the fixes above
+
+A second review pass over the changes listed above found four more:
+
+- **A plasmid saved reverse-complemented planned the wrong piece.** Reading
+  the cassette from the att-site numbering is right for a vector whose
+  insert crosses base 1 and wrong for one saved on the other strand: an
+  ordinary reverse-complemented entry clone came back with its *backbone*
+  as the insert, plus a warning that the sites were swapped. The direction
+  now follows the strand the sites are annotated on.
+- **A note saying "not a MultiSite vector" made the planner refuse the
+  vector.** Prose mentioning `attL3` was read as an `attL3` site. A
+  feature's label now settles what it is, and its note is never second-
+  guessed.
+- **Two features at the same coordinates could swap annotations**, making
+  one att site read as two and a valid plasmid be rejected.
+- **A feature name containing square brackets still crashed the export
+  dialog** — the earlier fix covered colours but not the dialog's own title
+  line.
+
+### Data-safety fixes
+
+A third pass over the same review, covering the items held back for a closer
+look. Three of these could destroy or expose your own data.
+
+- **Primers designed by the domesticator could vanish on the next launch.**
+  Saving them said *"Saved 20 primer(s) to 'Main'"* and wrote them to the
+  working primer file — but never into the collection that owns it, and the
+  collection is what the next launch restores from. So they were there for
+  the rest of the session and gone after a restart: 20 of 22 primers
+  destroyed in a reproducer. Cycling a primer's status with `Shift+S` had
+  the same shape, with every status change reverting on restart. Both now
+  save the same way everything else does.
+
+  The guard meant to catch exactly this had itself stopped working. It still
+  listed both of these as audited exceptions, but since the code was split
+  into modules it had been matching **nothing at all**, so it passed no
+  matter what was written. It now covers every module, and it fails if it
+  ever stops finding the writes it exists to police.
+
+- **Switching collections just after restoring a backup could delete
+  plasmids.** If the restored collections file no longer held the collection
+  you had active, the rescue that files orphaned plasmids under *Recovered
+  plasmids* was skipped and the switch wrote straight over them — three
+  plasmids existed nowhere afterwards. An empty working file is still left
+  alone, so a cold start cannot push emptiness over a collection that holds
+  plasmids.
+
+- **A migrate archive could keep its own settings for BABS, the robot and
+  network access.** Importing one deliberately keeps *your* values for
+  those, but a single malformed entry in the archive's settings made that
+  step fail outright — and because it runs after the archive's files are
+  already in place, the archive's values then stayed in force. It no longer
+  trips over malformed entries, and if it cannot finish for any other reason
+  those settings are removed rather than left as the archive set them.
+
+### Other fixes from the same review
+
+- **A spliced gene crossing a Gibson product's start lost exons.** Exon
+  positions were cut off at the sequence start instead of carried around it,
+  so a two-exon gene came back claiming 25 of its 45 coding bases; where
+  only one exon survived the cut, the intron was left annotated as coding. A
+  spliced feature sitting entirely across the start was dropped altogether
+  while an identical unspliced one survived. Exons now travel the same way
+  the feature's own position does, and a feature that really is dropped says
+  so in the response.
+
+- **Two RNA strands that cannot pair reported a binding energy.** The
+  heterodimer ΔG — `cofold-rna`, and the hybridisation term inside the RBS
+  strength estimate — minimised over both strands joined together, so one
+  strand's own hairpin could come back as binding: three pairs with no
+  possible base pair between them answered −2.8, −3.0 and −8.0 kcal/mol.
+  Binding now requires at least one pair *between* the strands, and strands
+  that cannot touch report the duplex-initiation cost alone. All 40 frozen
+  ViennaRNA reference cases are unchanged to the cent.
+
+- **The `pTetL promoter` preset described the wrong regulation.** Its
+  sequence is right, but the text claimed the Tn10 system — TetR-repressed,
+  de-repressed by anhydrotetracycline — when the element carries no tet
+  operator at all; it is tetracycline-inducible through a leader peptide
+  instead. It also offered `pTet` as an alternative name, sending anyone
+  searching for the TetR-controlled promoter to the wrong part. Both are
+  fixed, and the description now points at the TetR parts the catalogue does
+  have. The catalogue's drift guard covers alternative names now, since
+  those decide what a search finds.
+
+### Hardening
+
+- The web-demo update script runs as root. It no longer appends to a log
+  inside another account's home, and it publishes the demo's version by
+  replacing the file instead of emptying and rewriting it in place, refusing
+  outright if the target has been swapped for a link. **This needs a
+  redeploy to the droplet to take effect** — the copy in this repo is the
+  canonical one.
+
+### Two more reports from ukleiner
+
+- **An imported primer that faces backwards is no longer refused by *Add to
+  map*.** Tick a primer from the library, press *Add to map*, and a reverse
+  primer that anneals perfectly came back as *"does not bind this plasmid"* —
+  while `Ctrl+F` found its sequence on the plasmid and the *Primer Check* tab
+  listed the site at 100 % identity. Three places answering the same question
+  three different ways. Reported as issue #34.
+
+  A primer imported from a CSV has no orientation stored, which is correct:
+  the same 20-mer is a forward primer on one plasmid and a reverse primer on
+  the next, so which way it faces is a fact about the *pair*, not about the
+  oligo. *Add to map* was reading "no orientation" as "forward", and the
+  forward reading only ever looks for the primer's own 3′ end on the top
+  strand. So roughly half of any imported collection was unmappable. Where an
+  oligo lands is now worked out by trying both orientations against the
+  plasmid and keeping whichever actually anneals — the longer exact anneal
+  wins when both do, and a primer that anneals nowhere is still named and
+  skipped rather than drawn somewhere wrong.
+
+  The same assumption had a second, quieter half: the forward primers that
+  *did* map were drawn **without an arrow**, because the orientation written
+  onto the feature was the empty one that was stored. They now point the way
+  they extend.
+
+  If a primer still won't map, the refusal says to check the *Primer Check*
+  tab — a tab on the same screen — which lists partial sites with their
+  identity, so "it anneals at 85 %" and "it doesn't anneal" stop looking
+  alike.
+
+- **You can now pick which matched annotations to add, and the docs say how
+  to remove one.** Requested as issue #35.
+
+  The annotation preview — the one *File ▸ Annotate from library + presets*
+  and *Transfer annotations from…* both show — offered exactly two answers:
+  take every match, or take none. Matching is by sequence, so it will
+  sometimes offer a call that is correct but not how you annotate that region.
+  **Space** now ticks the row under the cursor and **Apply ticked** adds only
+  those; *All* and *None* are there for the bulk cases. **Apply all** still
+  means all whatever is ticked — the button that says *all* has to mean it —
+  and with nothing ticked *Apply ticked* stays greyed out rather than quietly
+  meaning "everything". Either way it is still one `Ctrl+Z` to take the whole
+  batch back.
+
+  Removing an annotation already worked and was simply written down nowhere:
+  select the feature — click it on the map, or move the cursor onto its row in
+  the **Features** sidebar — and press **Delete**. The annotation goes, the
+  DNA stays, `Ctrl+Z` puts it back. With no feature selected, **Delete**
+  opens the base-edit dialog instead, so you cannot delete DNA while aiming
+  at a label. Both halves are now in the README.
+
+  Agents get the same choice: `transfer-annotations` and
+  `annotate-from-presets` take a `select` list of indices into the matches
+  they just reported.
+
+- **Found while checking the above: the annotation preview's *Cancel* button
+  was off the right-hand edge of the screen** on a 100-column terminal — the
+  narrowest the app supports. The dialog was a fixed 110 columns wide with a
+  right-aligned button row. It now shrinks to fit.
+
+### The shortcuts overlay stops promising more than it can deliver
+
+Reported as issue #32, and the reporter was right about the headline: the `?`
+overlay opened with *"Every key shown works on every terminal"* and then
+listed 26 `Alt+…` bindings. On a Mac, none of those arrive until you
+configure the terminal, because Option composes characters — Option+L types
+`¬` — instead of being sent as Alt. The one line a stuck user reads told them
+their problem could not exist, and nothing in the app offered a way out.
+
+- The opening line now says what is actually true: the keymap is chosen to
+  avoid terminal collisions, but whether a key **arrives** is up to the
+  terminal — with a pointer to the new section at the bottom.
+- **macOS gets a block of its own, shown only on macOS**, with the setting
+  for Terminal.app, iTerm2 and Ghostty. It also records that Ghostty decides
+  by *keyboard layout* when the option is unset, which is why a UK-layout Mac
+  can behave differently from a US one on the same build. No Mac-specific
+  keymap and no ⌥/⌘ relabelling: the keystroke is the same keystroke, and
+  only delivery differs.
+- **`Esc` then the key** is now documented as the no-configuration route —
+  with its real limit attached. The reporter asked for it to be stated
+  unconditionally; typed by hand it only reaches the binding if the second
+  key lands inside the escape window, which is **100 ms**. Saying otherwise
+  would have swapped one overclaim for another, so the window is named, and
+  so is `ESCDELAY` for anyone who wants it relaxed
+  (`ESCDELAY=400 splicecraft`). The test asserts the figure against the
+  library's own constant, so it cannot drift.
+- **`Alt+M` now advertises what it actually diagnoses.** It reports the
+  modifier set that *arrived*, which answers "is my Alt key reaching the
+  app" as much as "did Shift+click survive" — and since it is itself an
+  `Alt+` binding, the row names the `Esc M` route for the user who cannot
+  press it.
+
+### A third audit pass over the Gateway planner
+
+All three were reachable from `plan-gateway`'s inline form, which takes
+features as raw JSON — so these are shapes a web form or a hand-written
+payload really posts, and each one was answered confidently.
+
+- **A destination vector could report a backbone bigger than itself.** An att
+  site annotated at `9000..100` on a 4,000 bp vector was accepted, and its
+  span measured as a negative number — which put the backbone at 7,875 bp and
+  the product at 8,775 bp on a molecule 4,000 bp long, with `ok` set and no
+  warning. Only the two coordinates that bound the cassette were being
+  range-checked, so the other two were free. All four are checked now, and a
+  site that genuinely crosses the origin still works.
+- **A zero-length att site planned a cassette.** A real att site is 25–125 bp;
+  `start == end` is a broken annotation, and the planner measured a confident
+  cassette from its edge. Refused by name.
+- **A minus strand written as text was read as forward.** `"-1"` — which is
+  what a web form posts for a number — was compared against the number `-1`,
+  failed, and fell through to "forward". A reverse-complement-stored entry
+  clone therefore transferred its own **backbone**, and the marker check then
+  warned that the user's *correct* annotation looked swapped. The same
+  molecule gave two different answers depending on how its strand was
+  spelled. It now goes through the same strand reader the rest of the app
+  uses, which also means an arrowless att site is reported arrowless instead
+  of being given an orientation it never claimed.
+
+  This is issue #34's root cause — an unexpected strand spelling quietly
+  coerced to forward — in a second subsystem, found by looking for the shape
+  rather than the symptom.
+
+
 ## [1.3.20] — 2026-11-27
 
 ### Bug fixes

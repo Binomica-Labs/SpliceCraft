@@ -1114,7 +1114,11 @@ class TestBabsAgentic:
 
     def test_list_endpoints_catalog_and_filter(self):
         full = sc._babs_list_endpoints({})
-        listed = [n.rstrip("*") for n in full["endpoints"].split(", ")]
+        # SPACE-separated since 2026-12-06 (the `", "` separators were
+        # 612 bytes that pushed the complete listing past the result
+        # budget). The count equality below is what proves no endpoint
+        # name contains a space, which is what makes that legal.
+        listed = [n.rstrip("*") for n in full["endpoints"].split()]
         assert full["total"] == len(sc._AGENT_HANDLERS) == len(listed)
         assert set(listed) == set(sc._AGENT_HANDLERS)
         primers = sc._babs_list_endpoints({"filter": "primer"})
@@ -1792,7 +1796,7 @@ class TestBabsAgentRobustness:
         assert "_truncated" not in text, (
             "the full catalogue no longer fits the tool-result budget — the model "
             "would see only part of it; make the listing more compact")
-        listed = json.loads(text)["endpoints"].split(", ")
+        listed = json.loads(text)["endpoints"].split()
         assert {n.rstrip("*") for n in listed} == set(sc._AGENT_HANDLERS)
         for n in listed:
             assert n.endswith("*") == sc._AGENT_HANDLERS[n.rstrip("*")][1], n
