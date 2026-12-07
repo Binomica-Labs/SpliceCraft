@@ -6874,6 +6874,13 @@ from splicecraft_search import (  # noqa: E402
     _online_safe_int as _online_safe_int,
     _online_clean_query as _online_clean_query,
     _online_http as _online_http,
+    # SearXNG — the open, self-hosted web-search provider (issue #33). The
+    # Settings screen validates the URL through `_searxng_base` so a typo is
+    # refused at save time instead of silently falling back.
+    _searxng_base as _searxng_base,
+    _searxng_resolve as _searxng_resolve,
+    _searxng_search as _searxng_search,
+    _web_search_provider as _web_search_provider,
     _ncbi_blast_delete_rid as _ncbi_blast_delete_rid,
     _ncbi_blast_online as _ncbi_blast_online,
     _ncbi_blast_parse_xml as _ncbi_blast_parse_xml,
@@ -35766,13 +35773,24 @@ class SettingsModal(_OneShotDismissScreen, ModalScreen):
             )
             yield Static(
                 "[dim]Optional — make Babs’ web + patent search robust. A "
-                "Brave Search key (free tier) powers ‘web-search’; a "
-                "PatentsView key powers ‘patent-search’. Without keys these "
-                "fall back to keyless Google/DuckDuckGo, which rate-limit. "
-                "Requires the lookup toggle above. Stored UNENCRYPTED in your "
-                "data dir — prefer a machine you control.[/dim]",
+                "SearXNG URL is the open, keyless option and WINS over the "
+                "Brave key: your query never leaves a box you run (its JSON "
+                "API is off by default — add ‘json’ to search: formats: in "
+                "settings.yml). A Brave Search key (free tier) also powers "
+                "‘web-search’; a PatentsView key powers ‘patent-search’. "
+                "With none of them, web search falls back to keyless "
+                "DuckDuckGo, which rate-limits. Requires the lookup toggle "
+                "above. Keys are stored UNENCRYPTED in your data dir — "
+                "prefer a machine you control.[/dim]",
                 id="set-lookup-note", markup=True,
             )
+            with Horizontal(classes="set-row set-row-ps"):
+                yield Label("SearXNG URL:")
+                yield Input(
+                    value=str(_get_setting("searxng_base_url", "")),
+                    placeholder="http://localhost:8080",
+                    id="set-searxng-url",
+                )
             with Horizontal(classes="set-row set-row-ps"):
                 yield Label("Brave Search key:")
                 yield Input(
@@ -35985,20 +36003,39 @@ class SettingsModal(_OneShotDismissScreen, ModalScreen):
 
     @on(Button.Pressed, "#set-lookup-keys-save")
     def _lookup_keys_save(self, _) -> None:
-        """Persist the optional Brave Search + PatentsView API keys. Both are
-        redacted in the change log (`_SENSITIVE_SETTING_KEYS`) and never exposed
-        via the agent settings allowlist."""
+        """Persist the SearXNG URL + the optional Brave / PatentsView keys.
+
+        The two keys are redacted in the change log
+        (`_SENSITIVE_SETTING_KEYS`); the SearXNG URL is not a credential so
+        it is stored plainly, and all three are absent from the agent
+        settings allowlist. A malformed URL is REFUSED here rather than
+        silently stored: `_searxng_base` degrades to `""` at search time, so
+        a typo would otherwise look saved and quietly fall back to
+        DuckDuckGo — the "silence instead of refusal" shape."""
         try:
+            searx_raw = self.query_one("#set-searxng-url", Input).value.strip()
             brave = self.query_one("#set-brave-key", Input).value.strip()
             pv = self.query_one("#set-pv-key", Input).value.strip()
         except NoMatches:
             return
+        # `_searxng_resolve` gives the REASON, not just a yes/no, so the
+        # dialog can say which part is wrong instead of restating the format.
+        _searx_ok, _searx_why = _searxng_resolve(searx_raw)
+        if searx_raw and not _searx_ok:
+            self._set_status(
+                f"[red]SearXNG URL not saved — {_searx_why}.[/red]")
+            return
+        _set_setting("searxng_base_url", searx_raw)
         _set_setting("brave_search_api_key", brave)
         _set_setting("patentsview_api_key", pv)
         armed = bool(_get_setting("allow_online_lookups", False))
-        have = [n for n, v in (("Brave", brave), ("PatentsView", pv)) if v]
-        msg = ("Saved " + " + ".join(have) + " key"
-               + ("s" if len(have) > 1 else "")) if have else "Keys cleared"
+        have = [n for n, v in (("SearXNG", searx_raw), ("Brave", brave),
+                               ("PatentsView", pv)) if v]
+        msg = ("Saved " + " + ".join(have)) if have else "Cleared"
+        # Name the provider that will actually answer, so a user who sets
+        # both does not have to guess the precedence.
+        if searx_raw and brave:
+            msg += " — SearXNG takes precedence for web search"
         if have and not armed:
             self._set_status(
                 f"[yellow]{msg} — but turn on ‘Allow Babs online database "
@@ -36008,16 +36045,18 @@ class SettingsModal(_OneShotDismissScreen, ModalScreen):
 
     @on(Button.Pressed, "#set-lookup-keys-clear")
     def _lookup_keys_clear(self, _) -> None:
-        """Wipe the stored Brave + PatentsView keys (the keyless best-effort
-        fallbacks still work)."""
-        for sel in ("#set-brave-key", "#set-pv-key"):
+        """Wipe the stored SearXNG URL + Brave / PatentsView keys (the keyless
+        best-effort DuckDuckGo fallback still works)."""
+        for sel in ("#set-searxng-url", "#set-brave-key", "#set-pv-key"):
             try:
                 self.query_one(sel, Input).value = ""
             except NoMatches:
                 pass
+        _set_setting("searxng_base_url", "")
         _set_setting("brave_search_api_key", "")
         _set_setting("patentsview_api_key", "")
-        self._set_status("[green]Online-lookup API keys cleared.[/green]")
+        self._set_status(
+            "[green]Online-lookup provider settings cleared.[/green]")
 
     # ── Min primer binding ────────────────────────────────────────────────
 
@@ -49145,6 +49184,17 @@ _SETTINGS_SCHEMA: "dict[str, tuple[tuple, object]]" = {
     "allow_online_lookups":    ((bool,),               False),
     "brave_search_api_key":    ((str,),                ""),
     "patentsview_api_key":     ((str,),                ""),
+    # The OPEN web-search provider (issue #33): the base URL of a SearXNG
+    # instance you run yourself. Takes precedence over the Brave key when
+    # set, because it keeps the query on your own infrastructure. NOT a
+    # secret — it is a URL, not a credential, so it stays out of
+    # `_SENSITIVE_SETTING_KEYS` for the same reason `ot2_host` does, and
+    # leaving it visible is what makes a typo debuggable. But it IS egress
+    # configuration and an SSRF vector, so like `allow_online_lookups` and
+    # the API keys it is deliberately absent from
+    # `_AGENT_SETTINGS_ALLOWLIST`: an agent able to set it could aim it at
+    # the cloud-metadata endpoint and read the reply out of `results`.
+    "searxng_base_url":        ((str,),                ""),
 }
 
 

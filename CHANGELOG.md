@@ -14,6 +14,75 @@
 
 ---
 
+## [1.3.22] — 2026-12-07
+
+An open web-search backend, and a note on how it got chosen.
+
+### New features
+
+- **Self-hosted SearXNG as the web-search provider** (issue #33). `web-search`
+  now prefers a [SearXNG](https://docs.searxng.org/) instance you run
+  yourself: open-source, no API key, and your query never leaves a box you
+  control. Set *Settings ▸ SearXNG URL* (`localhost:8080` is enough — a
+  host, `host:port` or a full URL all work, and a pasted `/search` suffix is
+  tolerated).
+
+  Provider order is **SearXNG → Brave → DuckDuckGo**, and the answer's
+  `provider` field always names the one that served it, so you never have to
+  guess. If you have both a SearXNG URL and a Brave key, SearXNG wins and
+  the Settings screen says so when you save.
+
+  Two things worth knowing, because they are the ones that bite:
+
+  - **SearXNG's JSON API is off by default.** A disabled format answers
+    `403`, so add `json` to `search: formats:` in that instance's
+    `settings.yml`. If it happens, the error says exactly this rather than
+    returning no results.
+  - **A malformed URL falls through instead of breaking search.** A typo
+    does not disable the Brave key you also configured — though the Settings
+    screen refuses to *save* an unusable URL in the first place, so a typo
+    cannot sit there looking stored while quietly doing nothing.
+
+  **Why this came from a vendor proposal and shipped as something else.** The
+  Monid team asked whether they could add their commercial API as an optional
+  backend, and they had read the code correctly: `web-search` already was one
+  provider in front of a narrow title/url/snippet contract. The seam was
+  real — so it got filled with the open option instead of the billed one.
+  Nothing about this needs an account.
+
+### Hardening
+
+- A self-hosted instance lives on loopback or a LAN address, which is exactly
+  what SpliceCraft's hardened network opener refuses — so this one path
+  cannot assert a public host. Two things replace that guard, both tested:
+  the URL setting is **human-only** (absent from the agent settings
+  allowlist, so an agent cannot aim it at a cloud-metadata endpoint and read
+  the reply out of the results), and **HTTP redirects are refused outright**,
+  since a search engine never legitimately redirects a query and following
+  one is how a trusted local URL becomes a fetch of somewhere else.
+
+- **A self-audit of the above, before it shipped**, which found five things
+  in the new code:
+
+  - **A wrong-shaped response crashed instead of refusing.** An instance
+    answering `results` as an object rather than a list, or a URL pointing at
+    something that is not a SearXNG at all, raised an internal error out of
+    the endpoint. Both now say what arrived and suggest checking the URL —
+    and a genuinely empty `results` is still just "no hits".
+  - **`host:0` silently became `host:8080`.** Port 0 is falsy, so the default
+    took over and searched a different target than the one named. Refused now,
+    along with a URL over 2,048 characters.
+  - **A URL with a username and password is refused rather than stripped.**
+    This setting is stored and displayed in plain text — it is a URL, not a
+    credential — so a pasted password would have ridden out in the Settings
+    screen and any diagnostic bundle. Dropping it quietly was no better:
+    basic auth would then fail with an unexplained 401. The refusal explains
+    why and never echoes the password back.
+  - **A result with no URL is dropped** rather than passed on as a hit with
+    nothing to open.
+  - **A bad URL now says which part is wrong** — the port, the scheme, the
+    length, the credentials — instead of restating the expected format.
+
 ## [1.3.21] — 2026-12-07
 
 Seven user reports closed — five feature requests and two bug reports. Two of the

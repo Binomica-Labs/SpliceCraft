@@ -673,6 +673,15 @@ Enzyme collections scope a restriction scan to what's actually on the bench.
   DIFFERENT setting from `allow_online_search`, which gates only `blast-online`
   and `hmmer-web` — see SKILL.md §7. `reference-lookup` and a plain
   `recall-knowledge` are local and ungated.
+- `web-search` has **three providers** and its `provider` field names the one
+  that answered, so read it rather than assuming: a self-hosted **SearXNG**
+  when the user set `searxng_base_url` (open-source, keyless), else **Brave**
+  when a key is set, else keyless **DuckDuckGo**, which is best-effort and
+  rate-limits (a `502` with a hint). You cannot set any of the three — they
+  are egress configuration and outside the agent settings allowlist. If a
+  SearXNG returns a 403 about `format=json`, relay it verbatim: that
+  instance needs `json` added to its `search: formats:` list, which is a
+  one-line change the user makes on their own server.
 
 ## Backup and maintenance
 

@@ -77,7 +77,7 @@ from splicecraft_persistence import (_refuse_export_into_data_dir, _safe_file_si
 from splicecraft_primer import (_mut_design_inner, _mut_design_outer, _scrub_design, _scrub_qc_primers, _scrub_qc_verify)
 from splicecraft_record import (_gb_text_to_record, _normalize_primer_seq,
                                 _topology_from_gb_text)
-from splicecraft_search import (_ONLINE_LOOKUP_MAX_HITS, _ONLINE_LOOKUP_QUERY_MAX, _PLASMIDSAURUS_ITEMS_LIMIT, _PLASMIDSAURUS_ITEMS_TRUNCATED_HINT, _PLASMIDSAURUS_RESULT_KINDS, _delete_hmm_db_files, _europepmc_search, _fpbase_search, _hmm_db_acquire_download_slot, _hmm_db_perform_download, _hmm_db_pressed, _hmm_db_release_download_slot, _hmmer_web_hmmscan, _ncbi_blast_db_for, _ncbi_blast_online, _ncbi_db_search, _ncbi_taxid_search, _online_clean_query, _online_max_query_len, _patent_search, _plasmidsaurus_credentials, _plasmidsaurus_fetch_item_zip, _plasmidsaurus_item_has_results, _plasmidsaurus_list_items, _plasmidsaurus_oauth_token, _read_url, _sanitize_plasmidsaurus_item_code, _uniprot_search, _web_search, _wikipedia_search)
+from splicecraft_search import (_ONLINE_LOOKUP_MAX_HITS, _ONLINE_LOOKUP_QUERY_MAX, _PLASMIDSAURUS_ITEMS_LIMIT, _PLASMIDSAURUS_ITEMS_TRUNCATED_HINT, _PLASMIDSAURUS_RESULT_KINDS, _delete_hmm_db_files, _europepmc_search, _fpbase_search, _hmm_db_acquire_download_slot, _hmm_db_perform_download, _hmm_db_pressed, _hmm_db_release_download_slot, _hmmer_web_hmmscan, _ncbi_blast_db_for, _ncbi_blast_online, _ncbi_db_search, _ncbi_taxid_search, _online_clean_query, _online_max_query_len, _patent_search, _plasmidsaurus_credentials, _plasmidsaurus_fetch_item_zip, _plasmidsaurus_item_has_results, _plasmidsaurus_list_items, _plasmidsaurus_oauth_token, _read_url, _sanitize_plasmidsaurus_item_code, _uniprot_search, _web_search, _web_search_provider, _wikipedia_search)
 from splicecraft_kozak import _kozak_context, _kozak_model_summary
 from splicecraft_cassette import (_CASSETTE_ELEMENTS, _CASSETTE_MAX_REPEAT_HITS,
                                   _CASSETTE_REPEAT_MIN,
@@ -13733,11 +13733,23 @@ def _h_web_search(app, payload):
     """General web search. Body: ``{query, max_hits?}``.
 
     Requires arming Settings → "Allow Babs online database lookups" (403
-    otherwise); only the query string leaves the box. Read-only. Uses the
-    official Brave Search API when a `brave_search_api_key` is set in Settings
-    (robust); otherwise falls back to DuckDuckGo's keyless HTML endpoint, which
-    is BEST-EFFORT and rate-limited (a 502 with a "rate-limited" hint if
-    blocked). Each hit: title, url, snippet."""
+    otherwise); only the query string leaves the box. Read-only. Each hit:
+    title, url, snippet.
+
+    Three providers, highest precedence first, and `provider` in the response
+    always names the one that answered:
+
+    * **SearXNG (self-hosted)** when `searxng_base_url` is set in Settings —
+      open-source, keyless, and the query never leaves a box you run. Note
+      that SearXNG's JSON API is OFF by default: add `json` to its
+      `search: formats:` list or it answers 403.
+    * **Brave** when `brave_search_api_key` is set (hosted, robust).
+    * **DuckDuckGo** otherwise — keyless, BEST-EFFORT and rate-limited (a 502
+      with a "rate-limited" hint if blocked).
+
+    Both of those settings are human-only: they are egress configuration, so
+    they are deliberately absent from the agent settings allowlist and an
+    agent can neither read nor set them."""
     if not _online_lookups_armed():
         return _online_lookups_refusal()
     query, n, err = _validate_lookup_payload(payload, _ONLINE_LOOKUP_MAX_HITS)
@@ -13745,12 +13757,13 @@ def _h_web_search(app, payload):
         return err
     assert query is not None  # validated non-None above; narrows for the engine
     brave_key = (_get_setting("brave_search_api_key", "") or "").strip()
+    searxng_url = (_get_setting("searxng_base_url", "") or "").strip()
     try:
-        results = _web_search(query, n, brave_key)
+        results = _web_search(query, n, brave_key, searxng_url)
     except Exception as exc:
         return _online_lookup_error(exc, "web-search")
     return {"ok": True, "source": "web", "query": query,
-            "provider": "Brave" if brave_key else "DuckDuckGo (best-effort)",
+            "provider": _web_search_provider(brave_key, searxng_url),
             "count": len(results), "results": results}
 
 

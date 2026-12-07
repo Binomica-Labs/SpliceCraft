@@ -315,5 +315,5 @@ Regenerate with `python3 scripts/gen_agent_endpoint_index.py`.
 | `update-primer` | W | Edit a `primer_bind` FEATURE on the loaded record — its label / sequence / strand / notes. |
 | `update-stored-primer` | W | Edit a primer STORED IN THE LIBRARY — rename it, move it through its order status, or flag it for the order cart. Body: `{sequence \| name \| id,… |
 | `verify-against-reads` | R | Verify a designed construct against sequencing reads — the "I built X, I got reads back, do they match?" check. Body: `{reference \| reference_id \|… |
-| `web-search` | R | General web search. Body: `{query, max_hits?}`. |
+| `web-search` | R | General web search. Body: `{query, max_hits?}`. Provider: self-hosted SearXNG, else Brave, else keyless DuckDuckGo; `provider` names it. |
 | `wikipedia-search` | R | Search Wikipedia for encyclopedic background. Body: `{query, max_hits?}`. |

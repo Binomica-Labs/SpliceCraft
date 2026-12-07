@@ -1015,8 +1015,11 @@ hidden by default, a **context lifebar**, a copy-pasteable transcript
   Wikipedia, general web search and patents, including opening a
   result and reading the page text. Off until *Settings → "Allow Babs
   online database lookups"*; only the query string (or the URL being
-  read) is ever sent, never a sequence. Web/patent search use Brave
-  Search / PatentsView keys if configured, else keyless fallbacks.
+  read) is ever sent, never a sequence. Web search prefers a
+  **self-hosted SearXNG** if you set its URL — open-source, no API key,
+  and the query stays on a box you run — then a Brave key, then keyless
+  DuckDuckGo; patent search uses a PatentsView key if configured, else a
+  keyless fallback. The answer says which provider served it.
 - **Model manager** — models organise into collections like plasmids:
   mark rows to move or bulk-uninstall, search HuggingFace for GGUF
   models, and pull with a live bytes/speed progress bar.

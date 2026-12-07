@@ -1220,11 +1220,22 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   egress above), but egress still requires the SpliceCraft user to
   arm Settings → "Allow Babs online database lookups" (`403` otherwise). That
   setting is the HUMAN half of the gate: deliberately NOT in the agent settings
-  allowlist, so an agent can't self-arm. web-search uses the Brave Search API
-  when a `brave_search_api_key` is set (else keyless DuckDuckGo, best-effort);
+  allowlist, so an agent can't self-arm. web-search picks a provider in this
+  order, and the response's `provider` field always names the one that
+  answered: **SearXNG** when `searxng_base_url` points at an instance you run
+  (open-source, keyless, and the query never leaves your own infrastructure —
+  note its JSON API is OFF by default, so add `json` to `search: formats:` in
+  that instance's settings.yml or it answers 403); then **Brave** when a
+  `brave_search_api_key` is set; then keyless **DuckDuckGo**, best-effort.
   patent-search uses PatentsView when a `patentsview_api_key` is set (else
   keyless Google Patents, best-effort). Both keys are secret — redacted in logs
-  and unreadable via the agent settings surface. A keyless provider that is
+  and unreadable via the agent settings surface. `searxng_base_url` is not a
+  credential so it is not redacted, but like the keys it is egress
+  configuration and is absent from the agent settings allowlist: an agent able
+  to set it would have an SSRF primitive. Because a self-hosted instance is
+  loopback or LAN by nature, that one path cannot assert a public host — so it
+  refuses HTTP redirects outright instead, which is what stops a trusted local
+  URL being bounced at the cloud-metadata endpoint. A keyless provider that is
   rate-limited returns `502` with a hint to add a key. Upstream/network failures
   → `502`. Every fetch routes through the SSRF-hardened opener with the
   fail-closed DEMO_MODE egress gate.

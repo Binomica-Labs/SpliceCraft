@@ -24,7 +24,14 @@ LOOKUP_EPS = ["fpbase-search", "uniprot-search", "literature-search",
               "genbank-search", "wikipedia-search", "web-search",
               "patent-search"]
 _GATE_KEYS = ("allow_online_lookups", "brave_search_api_key",
-              "patentsview_api_key")
+              "patentsview_api_key",
+              # The SearXNG base URL is not a credential, so it is NOT in
+              # `_SENSITIVE_SETTING_KEYS` (see `test_keys_are_sensitive_for_
+              # log_redaction`, which names the two real secrets). But it IS
+              # egress configuration and an SSRF vector, so it carries every
+              # other guard in this tuple: schema-known, not agent-settable,
+              # not echoed by `get-settings`.
+              "searxng_base_url")
 
 
 # ── registration / config guards ────────────────────────────────────────────
@@ -124,12 +131,45 @@ def test_success_shape(monkeypatch):
 
 
 def test_web_provider_label(monkeypatch):
-    monkeypatch.setattr(sa, "_web_search",
-                        lambda q, n, key: [{"title": "t", "url": "u", "snippet": "s"}])
+    """Three providers now, and the label must track which one answered.
+
+    The stub mirrors `_web_search`'s real signature on purpose — when the
+    SearXNG argument was added, this test is what caught the mismatch.
+    """
+    monkeypatch.setattr(
+        sa, "_web_search",
+        lambda q, n, key, searx="": [{"title": "t", "url": "u",
+                                      "snippet": "s"}])
     _arm(monkeypatch)
     assert H["web-search"][0](None, {"query": "x"})["provider"] == "DuckDuckGo (best-effort)"
     _arm(monkeypatch, brave_search_api_key="KEY")
     assert H["web-search"][0](None, {"query": "x"})["provider"] == "Brave"
+    # A self-hosted instance outranks the hosted key: the query stays on a
+    # box the user runs.
+    _arm(monkeypatch, brave_search_api_key="KEY",
+         searxng_base_url="http://localhost:8080")
+    assert H["web-search"][0](None, {"query": "x"})["provider"] == (
+        "SearXNG (self-hosted)")
+    # ...and a malformed URL must fall THROUGH to Brave, not disable it.
+    _arm(monkeypatch, brave_search_api_key="KEY",
+         searxng_base_url="host:99999")
+    assert H["web-search"][0](None, {"query": "x"})["provider"] == "Brave"
+
+
+def test_web_search_passes_the_searxng_url_through(monkeypatch):
+    """The endpoint must actually hand the setting to the engine — the
+    provider label alone would still read correctly if it didn't."""
+    seen = {}
+
+    def spy(q, n, key, searx=""):
+        seen.update(query=q, key=key, searx=searx)
+        return []
+    monkeypatch.setattr(sa, "_web_search", spy)
+    _arm(monkeypatch, brave_search_api_key="K",
+         searxng_base_url="http://localhost:8080")
+    H["web-search"][0](None, {"query": "x"})
+    assert seen["searx"] == "http://localhost:8080"
+    assert seen["key"] == "K"
 
 
 def test_patent_provider_label_and_total(monkeypatch):

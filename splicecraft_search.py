@@ -2572,12 +2572,252 @@ def _ddg_parse_html(html_text: str) -> "list[dict]":
     return out
 
 
-def _web_search(query: str, max_hits: int = 10,
-                brave_key: str = "") -> "list[dict]":
-    """General web search. With a Brave Search API key → the official Brave
-    API (robust). Without → DuckDuckGo's HTML endpoint (keyless, best-effort,
-    rate-limited). Returns {title, url, snippet}."""
+# ── SearXNG: the self-hosted, open-source provider ───────────────────────────
+# Why this exists (issue #33, 2026-12-07): a vendor proposed adding their
+# commercial API as an optional web-search backend, and they had aimed
+# correctly — `_web_search` already is one provider in front of a narrow
+# `{title, url, snippet}` contract. The seam is real; the answer was to fill
+# it with something OPEN rather than something billed. SearXNG is AGPL,
+# self-hosted, needs no key, and its JSON output maps onto that contract
+# one-to-one, so no adapter and no new dependency.
+#
+# **The knob is a URL, not an API key**, which is the whole point: there is no
+# credential to leak, nothing to redact, and the query leaves to a box the
+# user runs. That is strictly more private than any hosted provider,
+# including the Brave path below.
+#
+# TWO THINGS MAKE THE LOOPBACK CARVE-OUT SAFE, because a self-hosted instance
+# normally sits on `127.0.0.1:8080` or a LAN address and
+# `_build_hardened_url_opener` refuses exactly that (`_assert_public_host`):
+#   1. **`searxng_base_url` is NOT in `_AGENT_SETTINGS_ALLOWLIST`.** It is an
+#      egress key and an SSRF vector — an agent that could set it would point
+#      it at `169.254.169.254` and read the cloud-metadata response back out
+#      of the results array. Only the human sets it, same rule as
+#      `allow_online_lookups` and `ot2_host`.
+#   2. **Redirects are refused outright** (`_SearxngNoRedirectHandler`). A
+#      SearXNG instance never legitimately 3xx's a search; following one is
+#      the SSRF pivot that would turn a trusted local URL into a fetch of
+#      somewhere else. Same reasoning, and the same shape, as the Babs Ollama
+#      client's `_NoRedirectHandler`.
+# The response is still size-capped ([PIT-20]) and timeout-bounded.
+#
+# GOTCHA worth knowing before filing "it returns nothing": `format=json` is
+# OFF by default in SearXNG and a disabled format answers **403**, so the
+# instance needs `json` added to `search: formats:` in `settings.yml`. Most
+# PUBLIC instances leave it off, which is part of why this is framed as
+# "point it at your own instance".
+_SEARXNG_TIMEOUT_S = 20
+_SEARXNG_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+_SEARXNG_DEFAULT_PORT = 8080
+# Matches `_READ_URL_MAX_URL_LEN`: a settings value is user text and a 5,000
+# character host was accepted before this.
+_SEARXNG_MAX_URL_LEN = 2048
+
+
+def _searxng_resolve(raw: object) -> "tuple[str, str]":
+    """``(base_url, problem)`` for a user-supplied SearXNG URL.
+
+    **THE one parse.** `_searxng_base` is this function's first element, so
+    the search path and the Settings validator cannot disagree about whether
+    a URL is usable — the kind of split that had three surfaces answering one
+    question three ways in issue #34.
+
+    Exactly one of the pair is non-empty, EXCEPT for an unset value, which
+    yields `("", "")`: not configured is not an error, it just means this
+    provider does not apply and the next one answers.
+
+    Accepts `host`, `host:port`, `http://host:port`, a trailing slash, or a
+    trailing `/search` (what you get pasting from a browser). A path prefix
+    is kept, since SearXNG is often reverse-proxied at `/searxng`.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return "", ""
+    if len(text) > _SEARXNG_MAX_URL_LEN:
+        return "", (f"that URL is {len(text)} characters; the limit is "
+                    f"{_SEARXNG_MAX_URL_LEN}")
+    if "://" not in text:
+        text = "http://" + text
     import urllib.parse as _up
+    try:
+        p = _up.urlparse(text)
+        scheme, host = p.scheme, p.hostname
+        # `.port` raises ValueError on a non-numeric / out-of-range port, so
+        # read it inside the guard (the `ollama_base` lesson).
+        port_raw = p.port
+        username = p.username
+    except ValueError:
+        return "", ("that port is not a number in 1-65535 — give something "
+                    "like host:8080")
+    if scheme not in ("http", "https"):
+        return "", (f"scheme {scheme!r} is not supported — use http or https "
+                    f"(a SearXNG instance is reached over HTTP)")
+    if not host:
+        return "", "there is no host in that URL — try host:port"
+    if username or p.password:
+        # REFUSED, not stripped. This setting is deliberately not in
+        # `_SENSITIVE_SETTING_KEYS` (it is a URL, not a credential), so a
+        # password pasted here would ride out in plaintext in the Settings
+        # screen and any diagnostic bundle — the `[INV-147]` leak class.
+        # Silently dropping the userinfo is no better: basic auth then fails
+        # with an unexplained 401. The message never quotes the secret back.
+        return "", ("that URL carries a username/password. Credentials are "
+                    "refused here because this setting is stored and shown "
+                    "in plain text — put the instance on loopback, or behind "
+                    "a proxy that does not need credentials")
+    # `p.port or DEFAULT` is the `or` trap: port 0 is falsy, so `host:0`
+    # silently became `host:8080` — a different target than the user named.
+    if port_raw == 0:
+        return "", "port 0 is not a port — give something like host:8080"
+    port = (port_raw if port_raw is not None
+            else (443 if scheme == "https" else _SEARXNG_DEFAULT_PORT))
+    if ":" in host:                 # an IPv6 literal needs brackets in a URL
+        host = f"[{host}]"
+    path = p.path.rstrip("/")
+    if path.endswith("/search"):
+        path = path[: -len("/search")]
+    return f"{scheme}://{host}:{port}{path}", ""
+
+
+def _searxng_base(raw: object) -> str:
+    """The usable SearXNG base URL from `raw`, or `""`.
+
+    Degrades rather than raising, matching `ollama_base()`: a malformed
+    setting must not make every search blow up, it must make the provider
+    not apply so the next one is tried. Call `_searxng_resolve` when you
+    need to TELL the user what is wrong with it.
+    """
+    return _searxng_resolve(raw)[0]
+
+
+def _searxng_opener():
+    """A urllib opener for the user's own SearXNG that refuses redirects.
+
+    Deliberately NOT `_build_hardened_url_opener()` — that one asserts a
+    PUBLIC host and a self-hosted instance is loopback or LAN by nature. The
+    protection that replaces it is refusing 3xx entirely: see the block
+    comment above for why that is the load-bearing half.
+    """
+    import urllib.error
+    import urllib.request
+
+    class _SearxngNoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise urllib.error.HTTPError(
+                req.full_url, code,
+                f"the SearXNG endpoint tried to redirect to {newurl!r} — "
+                f"refused (possible SSRF pivot). Point searxng_base_url "
+                f"straight at the instance.",
+                headers, fp)
+
+    return urllib.request.build_opener(_SearxngNoRedirectHandler())
+
+
+def _searxng_search(query: str, max_hits: int, base: str) -> "list[dict]":
+    """Query a SearXNG instance's JSON API. Returns {title, url, snippet}.
+
+    Raises RuntimeError with the instance's own status on failure — notably
+    **403**, which is what a SearXNG answers when `json` is not in its
+    `search: formats:` list, i.e. the single most likely misconfiguration.
+    """
+    import json as _json
+    import socket
+    import urllib.error
+    import urllib.parse as _up
+    import urllib.request
+    url = base + "/search?" + _up.urlencode(
+        {"q": query, "format": "json"})
+    req = urllib.request.Request(url, headers={
+        "User-Agent": f"SpliceCraft/{_state._sc_version}",
+        "Accept": "application/json",
+    })
+    # The egress gate still applies: this is a network call like any other,
+    # and the hosted demo must refuse it rather than reach into its own host.
+    _state._demo_block_network_hook("SearXNG search")
+    try:
+        with _searxng_opener().open(req, timeout=_SEARXNG_TIMEOUT_S) as resp:
+            raw = resp.read(_SEARXNG_MAX_RESPONSE_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 403:
+            raise RuntimeError(
+                "SearXNG answered 403 for format=json. Add `json` to the "
+                "`search: formats:` list in that instance's settings.yml and "
+                "restart it — the JSON API is off by default."
+            ) from exc
+        raise RuntimeError(f"HTTP {exc.code} from the SearXNG instance") from exc
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", exc)
+        raise RuntimeError(f"cannot reach the SearXNG instance: {reason}"
+                           ) from exc
+    except socket.timeout as exc:
+        raise RuntimeError("the SearXNG instance timed out") from exc
+    if len(raw) > _SEARXNG_MAX_RESPONSE_BYTES:
+        raise RuntimeError(
+            f"SearXNG response exceeded the "
+            f"{_SEARXNG_MAX_RESPONSE_BYTES // (1024 * 1024)} MB cap")
+    try:
+        data = _json.loads(raw.decode("utf-8", "replace"))
+    except ValueError as exc:
+        raise RuntimeError(
+            "the SearXNG instance did not return JSON — check that "
+            "`json` is in its `search: formats:` list") from exc
+    # A SearXNG response is always a JSON OBJECT carrying `results`. A
+    # top-level array (or a bare string/number) is some other service, and
+    # reading it as "no hits" is the silence shape — the user would see an
+    # empty result set for a URL pointing at the wrong thing entirely.
+    if not isinstance(data, dict):
+        raise RuntimeError(
+            f"the SearXNG instance returned a JSON "
+            f"{type(data).__name__}, not an object with `results` — check "
+            f"the URL points at the instance itself and not at a proxy or "
+            f"error page.")
+    results = data.get("results")
+    # `(results or [])[:max_hits]` sliced whatever it was handed: a dict
+    # raised `KeyError: slice(None, 5, None)` and an int `TypeError: not
+    # subscriptable`, i.e. an unhandled 500 out of the endpoint instead of a
+    # named refusal. `null` is the one non-list that is legitimate — it means
+    # no hits — so it is separated from "this is not a SearXNG response".
+    if results is not None and not isinstance(results, list):
+        raise RuntimeError(
+            f"the SearXNG instance returned `results` as "
+            f"{type(results).__name__}, not a list — that is not a SearXNG "
+            f"JSON response. Check the URL points at the instance itself "
+            f"and not at a proxy or error page.")
+    out: "list[dict]" = []
+    for r in (results or [])[:max_hits]:
+        if not isinstance(r, dict):
+            continue
+        # A hit with no URL is unusable to every caller, and passing
+        # `{"url": None}` on pushes the None downstream into Babs' citations.
+        url = r.get("url")
+        if not isinstance(url, str) or not url.strip():
+            continue
+        out.append({"title": _lookup_clean_html(r.get("title")),
+                    "url": url,
+                    "snippet": _lookup_clean_html(
+                        r.get("content") or r.get("snippet"))})
+    return out
+
+
+def _web_search(query: str, max_hits: int = 10,
+                brave_key: str = "", searxng_url: str = "") -> "list[dict]":
+    """General web search. Returns {title, url, snippet}.
+
+    Provider precedence, highest first — `_web_search_provider` reports which
+    one a given configuration will use, and the endpoint echoes it:
+
+    1. **SearXNG**, when `searxng_base_url` names a usable instance. First
+       because it is the user's own box: no key, no third party, and the
+       query does not leave infrastructure they control.
+    2. **Brave Search API**, when `brave_search_api_key` is set (robust,
+       hosted, commercial free tier).
+    3. **DuckDuckGo's HTML endpoint** — keyless, best-effort, rate-limited.
+       The floor, so a user who configures nothing still gets results.
+    """
+    import urllib.parse as _up
+    base = _searxng_base(searxng_url)
+    if base:
+        return _searxng_search(query, max_hits, base)
     if brave_key:
         qs = _up.urlencode({"q": query, "count": max_hits})
         data = _online_lookup_json(
@@ -2599,6 +2839,21 @@ def _web_search(query: str, max_hits: int = 10,
         timeout=_ONLINE_LOOKUP_TIMEOUT_S,
         max_bytes=_ONLINE_LOOKUP_MAX_RESPONSE_BYTES)
     return _ddg_parse_html(body)[:max_hits]
+
+
+def _web_search_provider(brave_key: str = "", searxng_url: str = "") -> str:
+    """The provider name `_web_search` will use for this configuration.
+
+    One function so the agent response, the Settings screen and the tests
+    cannot disagree about which backend is live — the kind of split that made
+    three surfaces answer one question three different ways in issue #34.
+    Mirrors `_web_search`'s precedence exactly; a drift test pins that.
+    """
+    if _searxng_base(searxng_url):
+        return "SearXNG (self-hosted)"
+    if brave_key:
+        return "Brave"
+    return "DuckDuckGo (best-effort)"
 
 
 # ── read-url: fetch ONE page → readable text ─────────────────────────────────
