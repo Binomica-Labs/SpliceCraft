@@ -208,7 +208,29 @@ just prints the manual command) and opt-out via `SPLICECRAFT_SKIP_DEMO_REFRESH=1
 The script's canonical copy is **[`scripts/sc-update`](../scripts/sc-update)** in
 this repo — edit it there and redeploy with
 `scp scripts/sc-update root@<droplet>:/usr/local/bin/sc-update`, so a droplet
-rebuild can't silently lose a fix. It passes `--no-cache-dir` to pip for a
+rebuild can't silently lose a fix.
+
+From a machine without the droplet's SSH key — the DigitalOcean **web console**,
+say — the droplet can fetch its own copy instead, because this repo is public:
+
+```bash
+cd /usr/local/bin
+cp -a sc-update sc-update.bak
+U=https://raw.githubusercontent.com
+R=Binomica-Labs/SpliceCraft/v1.3.22
+curl -fsSL -O $U/$R/scripts/sc-update
+chmod +x sc-update
+sha256sum sc-update            # compare against the local file
+```
+
+Keep the lines short: a long command copied out of a wrapped terminal pane
+arrives with real newlines at the wrap points, and the break lands mid-token.
+Pin a TAG rather than `master` so what lands is a released file, and bump it
+whenever `sc-update` itself changes. One-time, on a droplet carried over from
+before 2026-12-07: `chown demo:demo ~demo/upgrade.log`, because the old script
+created that log as root and the current one writes it as `demo`.
+
+It passes `--no-cache-dir` to pip for a
 load-bearing reason: without it `pipx upgrade` reads pip's **cached** copy of the
 PyPI index and reports "already at latest `<previous>`" for a version published
 minutes earlier, even though the droplet can fetch the new release perfectly

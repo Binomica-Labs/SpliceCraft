@@ -29,8 +29,19 @@ set -u
 # ~demo/upgrade.log with a symlink and root's append lands wherever it points.
 # Doing the redirect INSIDE the `su` shell makes the write happen as `demo`,
 # so the only account that can influence that path is the one that owns it.
-su - demo -c 'pipx upgrade splicecraft --pip-args=--no-cache-dir \
-    >> "$HOME/upgrade.log" 2>&1'
+#
+# It reaches the log through a PIPE rather than `>>` because moving the write
+# inside the `su` also subjected it to demo's permissions — and bash SKIPS a
+# command whose redirection fails. A droplet carried over from the old script
+# still has a ROOT-owned upgrade.log sitting in demo's home, which demo cannot
+# append to, so `>>` made every run skip the upgrade and still exit 0: the
+# logging vetoing the job it exists to record (seen live 2026-12-07, one
+# minute after this file was first deployed). `tee` names the unwritable log
+# on stderr and the upgrade runs anyway. Fix an inherited one with
+# `chown demo:demo ~demo/upgrade.log` — root must NOT chown it from in here,
+# since that is the symlink-follow this whole block exists to avoid.
+su - demo -c 'pipx upgrade splicecraft --pip-args=--no-cache-dir 2>&1 \
+    | tee -a "$HOME/upgrade.log" >/dev/null'
 
 systemctl restart splicecraft-demo
 

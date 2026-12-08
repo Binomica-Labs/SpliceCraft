@@ -58,7 +58,12 @@ def _harness(tmp_path):
         "esac\n")
     (bin_dir / "systemctl").write_text(
         f'#!/bin/bash\nprintf "%s\\n" "$*" >> "{tmp_path}/systemctl.log"\n')
-    (bin_dir / "pipx").write_text("#!/bin/bash\necho upgraded\n")
+    # Records its own invocation, so a test can tell "pipx ran" from "the
+    # script merely built a command line containing the word pipx".
+    (bin_dir / "pipx").write_text(
+        "#!/bin/bash\n"
+        f'printf "%s\\n" "$*" >> "{tmp_path}/pipx-calls.log"\n'
+        "echo upgraded\n")
     for name in ("su", "systemctl", "pipx"):
         (bin_dir / name).chmod(0o755)
     return script, www, home, bin_dir
@@ -131,6 +136,33 @@ class TestTheLogIsWrittenByTheAccountThatOwnsIt:
             "the log redirect is not inside the su payload, so root is doing "
             "the write")
         assert (home / "upgrade.log").exists()
+
+    def test_an_unwritable_log_does_not_skip_the_upgrade(self, tmp_path):
+        """The log is a convenience; the upgrade is the job.
+
+        Moving the write inside the `su` also subjected it to demo's
+        permissions, and bash does not run a command whose redirection
+        fails. A droplet carried over from the old script has a ROOT-owned
+        upgrade.log in demo's home, so `>>` skipped pipx on every run and
+        still exited 0 — seen live on the droplet 2026-12-07, one minute
+        after the hardened script was first deployed.
+        """
+        script, _www, home, bin_dir = _harness(tmp_path)
+        log = home / "upgrade.log"
+        log.write_text("left behind by the old root-side redirect\n")
+        log.chmod(0o444)          # as demo sees a root-owned 0644 log
+        try:
+            res = _run(script, bin_dir)
+        finally:
+            log.chmod(0o644)      # so tmp_path cleanup can unlink it
+
+        ran = tmp_path / "pipx-calls.log"
+        assert ran.exists() and "upgrade" in ran.read_text(), (
+            "the unwritable log stopped the upgrade from running at all; "
+            f"stderr was: {res.stderr}")
+        # It must SAY so rather than failing silently — that is the whole
+        # difference between this and the bug.
+        assert "upgrade.log" in res.stderr, res.stderr
 
     def test_root_never_redirects_into_a_home_directory(self):
         """Structural half: whatever the stubs do, the real file must not

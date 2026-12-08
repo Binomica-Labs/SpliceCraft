@@ -14,6 +14,34 @@
 
 ---
 
+## [1.3.23] — 2026-12-07
+
+A fix to the web demo's auto-updater, caught by watching the previous fix run.
+
+### Bug fixes
+
+- **The hosted demo at [splicecraft.bio](https://splicecraft.bio) could have
+  quietly stopped updating itself.** The staleguard that keeps the demo in
+  step with PyPI writes a log into the demo account's home directory. 1.3.21
+  moved that write out of the root shell and into the demo account's own, so
+  the script can no longer be talked into writing somewhere it shouldn't —
+  but on a server carried over from the older script, that log file still
+  belonged to `root`, and the demo account could not append to it. A shell
+  does not run a command whose output redirection fails, so the upgrade step
+  was skipped outright while the script still reported success and still
+  refreshed the version shown on the site.
+
+  The log is reached through a pipe now: an unwritable log gets named on the
+  error stream, and the upgrade runs anyway. Logging can no longer veto the
+  job it exists to record. The live demo was repaired by hand within the hour
+  and is serving the current release; this change is what stops the same
+  thing happening on a rebuilt server.
+
+  Also documented: how to redeploy that script from a machine without the
+  server's SSH key, which is how this one was found.
+
+---
+
 ## [1.3.22] — 2026-12-07
 
 An open web-search backend, and a note on how it got chosen.
