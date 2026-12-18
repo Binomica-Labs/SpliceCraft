@@ -14,7 +14,7 @@
 
 ---
 
-## [Unreleased]
+## [1.3.24] — 2026-12-18
 
 A cosmetic and agent-side-door audit: what the app *shows* you, and what an
 assistant driving it is allowed to do on its own.
