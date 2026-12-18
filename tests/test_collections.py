@@ -1698,6 +1698,55 @@ class TestImportNeverOverwritesAnotherPlasmidsOriginal:
         assert sc._load_dna_original(first["id"]) == ours
 
 
+class TestImportedIdsSurviveTheNextLoad:
+    """[INV-244] Folder import created `.gb` entries as id = LOCUS name,
+    name = filename stem. That breaks [PIT-36]'s id == sanitize(name), so the
+    next load in ANY process (the app's next launch, the script's next run,
+    an agent) re-keyed them, leaving whatever had pointed at the old id
+    pointing at nothing. Entries are now created exactly as that backfill
+    would leave them, so it has nothing to change."""
+
+    @staticmethod
+    def _rekeys(entries) -> int:
+        import copy
+        return sc._backfill_library_ids_match_names(copy.deepcopy(entries))[1]
+
+    def test_a_gb_whose_locus_differs_from_its_filename(self, tmp_path):
+        (tmp_path / "a.gb").write_text(_MIN_GB)          # LOCUS is "OK"
+        (entry,), _ = sc._bulk_import_folder(tmp_path)
+        assert entry["id"] == "a"
+        assert self._rekeys([entry]) == 0
+
+    def test_awkward_names_all_come_out_canonical(self, tmp_path):
+        stems = ("pUC19 (a)", "pUC19-a", "DEMO 27 ", "x  y", "Δ-vector", "+++")
+        for stem in stems:
+            (tmp_path / f"{stem}.gb").write_text(_MIN_GB)
+        entries, failures = sc._bulk_import_folder(tmp_path)
+        assert len(entries) == len(stems), failures
+        assert self._rekeys(entries) == 0
+        assert len({e["id"] for e in entries}) == len(stems)
+        assert all(e["name"] == e["name"].strip() for e in entries)
+
+    def test_subfolder_duplicates_come_out_canonical(self, tmp_path):
+        for d in ("a", "b", "c"):
+            (tmp_path / d).mkdir()
+            (tmp_path / d / "dup.gb").write_text(_MIN_GB)
+        entries, _ = sc._bulk_import_folder(tmp_path, recursive=True)
+        assert sorted(e["id"] for e in entries) == ["dup", "dup_2", "dup_3"]
+        assert self._rekeys(entries) == 0
+
+    def test_a_dna_original_stays_under_the_id_its_entry_keeps(self, tmp_path):
+        import shutil
+        from pathlib import Path
+        for f in sorted(Path(__file__).parent.glob("*.dna"))[:3]:
+            shutil.copy(f, tmp_path / f.name)
+        entries, _ = sc._bulk_import_folder(tmp_path)
+        assert entries
+        assert self._rekeys(entries) == 0
+        for e in entries:
+            assert sc._load_dna_original(e["id"]) is not None, e["id"]
+
+
 class TestBulkImportReasonStringHardening:
     """The folder-level reason strings carry names that came off the
     FILESYSTEM (possibly from an unzipped archive) into a Textual toast

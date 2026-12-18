@@ -14,6 +14,27 @@
 
 ---
 
+## [Unreleased]
+
+### Bug fixes
+
+- **A plasmid imported from a folder could change its internal id the next time
+  SpliceCraft started.** A GenBank file whose record name differed from the
+  file name got one id at import and a different one at the next launch, so
+  anything that referred to it in between (a construction's history, for
+  example) lost the link. The same applied to files imported from a
+  multi-record GenBank or FASTA file whose names differ only in punctuation.
+  Each plasmid now gets the id it keeps.
+- **The bulk-import script (`scripts/bulk_import.py`) couldn't save anything.**
+  SpliceCraft's protection against stray writes refused it, so every run ended
+  in an error and created no collection. It is now one of the programs allowed
+  to write your library, and it earns that the way the app does: it takes the
+  data-folder lock first, so it refuses to run while SpliceCraft is open
+  instead of writing under it. Its new `--recursive` option imports subfolders
+  too, and it no longer crashed after a successful save.
+
+---
+
 ## [1.3.24] — 2026-12-18
 
 A cosmetic and agent-side-door audit: what the app *shows* you, and what an

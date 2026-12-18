@@ -1629,6 +1629,22 @@ class TestMultiRecordEntryNames:
         assert [e["name"] for e in coll["plasmids"]] == ["pX", "pX (2)"]
         assert [e["id"] for e in coll["plasmids"]] == ["pX", "pX_2"]
 
+    def test_names_that_clean_to_one_id_need_no_re_key(
+            self, tmp_path, isolated_library):
+        """[INV-244] "pUC19_a" and "pUC19-a" are two names but one canonical
+        id; created as the records' own ids, the next load re-keyed one."""
+        import copy
+        p = tmp_path / "clash.gb"
+        p.write_text(_gb_record_text("pUC19_a", "ACGT" * 30)
+                     + _gb_record_text("pUC19-a", "GGCC" * 30))
+        recs = sc._genbank_records_to_seqrecords(
+            sc._parse_genbank_file_records(str(p)), str(p))
+        sc._create_genbank_collection("Clash", recs, str(p))
+        plasmids = sc._find_collection("Clash")["plasmids"]
+        assert len({e["id"] for e in plasmids}) == 2
+        _, n = sc._backfill_library_ids_match_names(copy.deepcopy(plasmids))
+        assert n == 0, [(e["id"], e["name"]) for e in plasmids]
+
     def test_spaced_display_names_survive_a_multi_record_file(
             self, tmp_path, isolated_library):
         """[INV-98] A file of records SpliceCraft wrote carries each typed

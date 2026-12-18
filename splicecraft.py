@@ -1735,7 +1735,7 @@ def _announce_recovered_orphans(msg: str) -> None:
 # single function call" — was unacceptable.
 #
 # This module-level gate refuses every `_safe_save_json` write unless
-# the running process has explicitly opted in. The four sanctioned
+# the running process has explicitly opted in. The five sanctioned
 # callers flip the flag:
 #
 #   1. `PlasmidApp.main()` — the real app, after argv parsing.
@@ -1744,6 +1744,13 @@ def _announce_recovered_orphans(msg: str) -> None:
 #   3. Agent HTTP server `serve_forever` — `--agent-api` flag.
 #   4. `_authorize_writes_for_sandbox(data_dir)` — explicit opt-in for
 #      verifier scripts; refuses unless `data_dir` is a tempdir.
+#   5. `scripts/bulk_import.py` (2026-12-17, by the user's decision) —
+#      writes the REAL data dir, so it earns that the way `main()` does:
+#      it takes the data-dir lock FIRST (refusing while any SpliceCraft
+#      holds it) and authorises only after, for its own process.
+#
+# Adding a sixth is a policy decision for the user, not a fix: a writer
+# that skips the lock overwrites a running app's saves.
 #
 # Probes that just `import splicecraft` + `_save_*` get a hard
 # `RuntimeError` instead of nuking user data. The CLAUDE.md sacred-
@@ -1771,10 +1778,11 @@ def _announce_recovered_orphans(msg: str) -> None:
 
 
 def _authorize_writes(*, reason: str) -> None:
-    """Internal: flip the authorisation flag. Three legitimate callers
-    use this (main, conftest, agent server). Verifier scripts go
-    through `_authorize_writes_for_sandbox` so they pay for proof that
-    the data dir is sandboxed."""
+    """Internal: flip the authorisation flag. Four legitimate callers
+    use this (main, conftest, agent server, `scripts/bulk_import.py`
+    after it takes the data-dir lock). Verifier scripts go through
+    `_authorize_writes_for_sandbox` so they pay for proof that the data
+    dir is sandboxed."""
     _state._SAVES_AUTHORIZED = True
     _state._SAVES_AUTHORIZED_REASON = reason
 
@@ -4394,6 +4402,21 @@ def _gb_text_for_source_file(record) -> str:
     return _record_to_gb_text(clone)
 
 
+def _library_id_for_name(name: object) -> str:
+    """The id [PIT-36]'s invariant gives a library entry named `name`:
+    `sanitize(name.strip())`, or '' for a name with nothing usable in it.
+
+    THE one derivation: `_backfill_library_ids_match_names` enforces it on
+    every first load, and `_record_to_library_entry` creates entries with
+    it. An entry created any other way is re-keyed by the next load in ANY
+    process, so something that pointed at its old id meanwhile (a history
+    parent, a `.dna` original stored under that id) is left pointing at
+    nothing. Folder imports did exactly that with `record.id` until
+    2026-12-18 ([INV-244])."""
+    nm = str(name or "").strip()
+    return re.sub(r"[^A-Za-z0-9_]+", "_", nm).strip("_") if nm else ""
+
+
 def _backfill_library_ids_match_names(
         entries: list[dict]) -> "tuple[list[dict], int]":
     """Enforce two invariants across library entries:
@@ -4471,8 +4494,7 @@ def _backfill_library_ids_match_names(
         name_changed = (nm != raw_nm)
         if name_changed:
             e["name"] = nm
-        desired = (re.sub(r"[^A-Za-z0-9_]+", "_", nm).strip("_")
-                   if nm else "")
+        desired = _library_id_for_name(nm)
         rows.append([idx, e, cur_id, desired, name_changed])
 
     def _fits(cur: str, desired: str) -> bool:
@@ -11134,11 +11156,15 @@ def _record_to_library_entry(record, source_path: Path, *,
                                  name: "str | None" = None) -> dict:
     """Build a plasmid_library.json entry dict from a SeqRecord.
 
-    Display name uses the original filename stem (spaces preserved); the
-    LOCUS-safe `record.id` is kept as the entry id. This way a CommercialSaaS
-    file named "FFE 1 ENTRY UPD.dna" shows up in the panel as
-    "FFE 1 ENTRY UPD" (truncated to 14 chars by the panel) rather than
-    the underscored LOCUS form.
+    Display name uses the original filename stem (spaces preserved), so a
+    CommercialSaaS file named "FFE 1 ENTRY UPD.dna" shows up in the panel as
+    "FFE 1 ENTRY UPD" rather than the underscored LOCUS form. The entry id
+    is `_library_id_for_name(name)` — the id [PIT-36]'s invariant requires
+    — NOT `record.id`: a `.gb` whose LOCUS differs from its filename used to
+    be created as id=LOCUS, name=stem, and the next load in any process
+    re-keyed it ([INV-244]). `record.id` survives only as the fallback for a
+    name with nothing usable in it, which is what the backfill keeps too.
+    The name is trimmed for the same reason (the backfill trims it).
 
     ``name`` overrides the stem, for a file that holds MORE than one record:
     the stem names the file, not each record in it, and every entry of a
@@ -11161,10 +11187,12 @@ def _record_to_library_entry(record, source_path: Path, *,
     # Strip control chars (newline, tab, carriage return, NUL). Replace
     # with underscore so the name stays readable.
     cleaned = "".join(c if c.isprintable() else "_" for c in raw_name)
-    display_name = cleaned[:_BULK_IMPORT_MAX_NAME_LEN] or "plasmid"
+    # Trimmed AFTER the cap, so the cut can't leave a trailing space either.
+    display_name = cleaned[:_BULK_IMPORT_MAX_NAME_LEN].strip() or "plasmid"
     entry: dict = {
         "name":    display_name,
-        "id":      record.id,
+        "id":      (_library_id_for_name(display_name)
+                    or str(record.id or "").strip() or "plasmid"),
         "size":    len(record.seq),
         "n_feats": len([f for f in record.features if f.type != "source"]),
         "source":  f"file:{source_path.name}",
@@ -66646,6 +66674,9 @@ def _create_genbank_collection(name: str, records: list,
     plasmids = [_record_to_library_entry(rec, src_path, name=nm)
                 for rec, nm in zip(records,
                                    _multi_record_entry_names(records, src_path))]
+    # Two record names can clean to one id ("pUC19 (a)", "pUC19-a"): make the
+    # ids unique NOW, exactly as the next load's backfill would ([INV-244]).
+    _backfill_library_ids_match_names(plasmids)
     shell = {
         "name":        name,
         "description": (
@@ -66680,6 +66711,8 @@ def _create_fasta_collection(name: str, records: list, file_path: str) -> None:
     plasmids = [_record_to_library_entry(rec, src_path, name=nm)
                 for rec, nm in zip(records,
                                    _multi_record_entry_names(records, src_path))]
+    # Unique canonical ids now, not at the next load ([INV-244]).
+    _backfill_library_ids_match_names(plasmids)
     # Append the empty-shell collection first; the active-collection
     # mirror in `_save_library` then fills its `plasmids` array.
     shell = {
