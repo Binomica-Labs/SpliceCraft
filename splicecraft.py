@@ -43,7 +43,7 @@ from io import StringIO as StringIO
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-__version__ = "1.3.25"
+__version__ = "1.3.26"
 
 # Release date of `__version__`, stamped by release.py alongside the version
 # bump (ISO `YYYY-MM-DD`). Used for the publication year in `--citation` /
@@ -29373,7 +29373,7 @@ Click a CDS bar (or its amino-acid letters) and `Ctrl+C` copies the **protein** 
 | `Alt+Shift+F` | Add a feature from the current selection |
 | `Alt+Shift+C` | Capture the current selection into the feature library |
 | `Enter` (on a feature) | Open the feature editor (read-only; press **Edit** to modify) |
-| `Delete` | **Remove an annotation without touching the DNA** — select the feature first (click it on the map, or move the cursor onto its row in the **Features** sidebar), then `Delete`: the annotation goes, the bases stay, `Ctrl+Z` restores it. With **no** feature selected, opens the edit dialog set to **Delete** the base(s) at the cursor / selection (a modal confirm, not an instant delete), so DNA is never removed while you are aiming at a label |
+| `Delete` | **Remove an annotation without touching the DNA** — select the feature first (click it on the map, or move the cursor onto its row in the **Features** sidebar), then `Delete`: the annotation goes, the bases stay, `Ctrl+Z` restores it. **On a Mac keyboard this is `Fn`+`Delete`** — the key labelled *Delete* is backspace, which the app reads as a different key. Whatever your keyboard sends, `Enter` on the feature opens the editor, which has a **Delete** button. With **no** feature selected, opens the edit dialog set to **Delete** the base(s) at the cursor / selection (a modal confirm, not an instant delete), so DNA is never removed while you are aiming at a label |
 | `Ctrl+Z` · `Ctrl+Y` | Undo · redo |
 
 ## Cloning & analysis tools
@@ -29471,6 +29471,23 @@ look before assuming. The keystroke itself never changes — `Alt+K` is still
 it, and Terminal.app is reported not to. Press `Ctrl+_` instead (Ctrl, Shift
 and the minus key on a US layout), which opens **Find feature** the same way,
 or use File ▸ *Find feature in this plasmid*.
+
+### macOS — `Delete` is `Fn`+`Delete`
+
+`Delete` in the tables above means **forward** delete. On a MacBook keyboard
+that is **`Fn`+`Delete`**; the key labelled *Delete* is backspace, which the
+app reads as a different key and ignores. Full-size Apple keyboards have a
+separate `⌦` that works on its own.
+
+This bites hardest when removing an annotation, because the keystroke is
+otherwise silent — nothing to misread, just nothing happening. Either of
+these works regardless of keyboard: press `Enter` on the feature and click
+**Delete** in the editor, or run `splicecraft-cli delete-feature <idx>` with
+the index from `splicecraft-cli features`.
+
+`backspace` is deliberately **not** accepted as a second key for it: on any
+terminal without the Kitty keyboard protocol, `Ctrl+H` arrives as backspace
+too, so the alias would turn the History shortcut into a delete.
 """
 
 
@@ -54637,6 +54654,20 @@ class FeatureEditModal(ModalScreen):
                         "this feature, or the whole group."
                     ),
                 )
+                # Issues #35 + #36: until now the ONLY way to remove an
+                # annotation was the `Delete` key, and two reporters in a
+                # row concluded the capability didn't exist — one after
+                # searching the docs, one after pressing a Mac keycap that
+                # sends backspace, not forward-delete. Both looked here
+                # first. A button can't be swallowed by a terminal or a
+                # keyboard layout, so this is the route that always works.
+                yield Button(
+                    "Delete", id="btn-featedit-delete", variant="error",
+                    tooltip=(
+                        "Remove this annotation. The DNA is untouched "
+                        "and Ctrl+Z puts the annotation back."
+                    ),
+                )
                 yield Button("Cancel", id="btn-featedit-cancel")
 
     def on_mount(self) -> None:
@@ -55624,6 +55655,30 @@ class FeatureEditModal(ModalScreen):
             UngroupScopeModal(gid),
             callback=_on_scope,
         )
+
+    @on(Button.Pressed, "#btn-featedit-delete")
+    def _on_delete(self) -> None:
+        """Remove this annotation (issues #35 / #36).
+
+        Dismisses with `action="delete"` for `_apply_feature_delete`, which
+        is the SAME path the `Delete` key takes — one entry point, so the
+        button and the keystroke cannot drift apart (the LibraryPanel's `−`
+        button shares its keyboard route for the same reason).
+
+        No extra confirm, deliberately: this removes an annotation and not
+        one base of DNA, it toasts what went, and a single `Ctrl+Z` puts it
+        back — the same contract the keyboard gesture has always had. A
+        confirm here would also be the only one in a dialog whose other
+        canvas-mutating buttons (Split / Merge / Remove row) have none.
+
+        Refuses mid-edit rather than silently discarding the form, matching
+        Group / Ungroup."""
+        if self._editing:
+            self._set_status(
+                "[yellow]Press Save (or Cancel) before deleting.[/yellow]"
+            )
+            return
+        self.dismiss({"action": "delete", "idx": self._idx})
 
     def _editing_disabled_for_ops(self) -> bool:
         """Structural ops (split/merge/add/remove) gate on Edit
@@ -120392,6 +120447,77 @@ def _register_splicecraft_theme(app) -> None:
         app.theme = "splicecraft-black"
 
 
+# ── Binding-key precedence ([INV-245]) ───────────────────────────────────────
+#
+# One Textual `Binding` can carry SEVERAL keys, comma-joined: `Input` binds
+# `"home,ctrl+a"`, `"end,ctrl+e"`, `"delete,ctrl+d"`, `"ctrl+u,super+backspace"`
+# and `"ctrl+c,super+c"` that way. Testing `binding.key == "home"` therefore
+# misses the key half the time, which is how six App-level `priority=True`
+# bindings came to swallow keystrokes aimed at the library search box without
+# anybody noticing. Always split before comparing.
+
+def _binding_key_names(key: "object") -> "frozenset[str]":
+    """The individual key names in one `Binding.key` spec."""
+    if not key:
+        return frozenset()
+    return frozenset(
+        part.strip() for part in str(key).split(",") if part.strip()
+    )
+
+
+# type -> its keys / its priority action→keys map. Both are derived from
+# class-level `BINDINGS` constants, so one pass per class is enough; the
+# caches keep `check_action` (called for every binding on every keypress)
+# off the MRO walk.
+_WIDGET_KEY_CACHE: "dict[type, frozenset[str]]" = {}
+_PRIORITY_ACTION_KEY_CACHE: "dict[type, dict[str, frozenset[str]]]" = {}
+
+
+def _widget_self_bound_keys(widget_cls: type) -> "frozenset[str]":
+    """Every key `widget_cls` or an ancestor binds for itself.
+
+    Walks the MRO because `BINDINGS` is per-class and Textual merges the
+    chain at runtime — `_SearchInput` declares none of its own and inherits
+    the whole editing keymap from `Input`."""
+    cached = _WIDGET_KEY_CACHE.get(widget_cls)
+    if cached is not None:
+        return cached
+    keys: "set[str]" = set()
+    for klass in getattr(widget_cls, "__mro__", (widget_cls,)):
+        for binding in klass.__dict__.get("BINDINGS", ()) or ():
+            keys |= _binding_key_names(
+                getattr(binding, "key", binding
+                        if isinstance(binding, str) else None)
+            )
+    result = frozenset(keys)
+    _WIDGET_KEY_CACHE[widget_cls] = result
+    return result
+
+
+def _priority_binding_keys_for_action(
+    app_cls: type, action: str,
+) -> "frozenset[str]":
+    """The keys that reach `action` from a `priority=True` App binding.
+
+    Only priority bindings are mapped: a NON-priority App binding is already
+    checked after the focused widget's own, so it cannot steal anything and
+    must keep working (`backspace` → `delete_feature` relies on exactly
+    that)."""
+    table = _PRIORITY_ACTION_KEY_CACHE.get(app_cls)
+    if table is None:
+        table = {}
+        for binding in getattr(app_cls, "BINDINGS", ()) or ():
+            if not getattr(binding, "priority", False):
+                continue
+            act = str(getattr(binding, "action", "") or "")
+            if not act:
+                continue
+            table[act] = table.get(act, frozenset()) | _binding_key_names(
+                getattr(binding, "key", None))
+        _PRIORITY_ACTION_KEY_CACHE[app_cls] = table
+    return table.get(action, frozenset())
+
+
 class PlasmidApp(App):
     """The Textual application — owns global keyboard state, undo
     stashes, autosave, agent-API dispatch, modal stack management.
@@ -122793,6 +122919,20 @@ NcbiTaxonPickerModal { align: center middle; }
         Binding("v",           "toggle_map_view",  "⊙/─ View",      show=False, priority=True),
         Binding("l",           "toggle_connectors","Connectors",    show=False, priority=True),
         Binding("r",           "toggle_restr",     "RE sites",      show=False, priority=True),
+        # Issue #36: `delete` is FORWARD delete, which a terminal sends as
+        # `\x1b[3~`. On a MacBook keyboard that is Fn+Delete — the key
+        # LABELLED *Delete* is backspace — so the documented gesture did
+        # nothing and read as "deleting annotations isn't implemented". The
+        # second reporter in a row to conclude that (#35 got there through
+        # the docs). **Do NOT alias `backspace` onto this action**: the Mac
+        # Delete key (0x7f) and `Ctrl+H` (0x08) BOTH arrive as `backspace`
+        # on every terminal without the Kitty keyboard protocol, and
+        # Ctrl+H is the advertised History alias ([PIT-14]) — so the alias
+        # would make a documented, harmless shortcut silently delete an
+        # annotation. Verified by feeding the bytes through `XTermParser`,
+        # which is the only way to see it ([INV-241]). The answer is the
+        # macOS note in the help overlay plus the editor's own Delete
+        # button, neither of which depends on which byte a keycap sends.
         Binding("delete",      "delete_feature",   "Del feature",   show=False, priority=True),
         # Quit moved from `q` to Ctrl+Q (2026-05-01) — `q` is too
         # likely to be typed in any context (label, search, etc.) and
@@ -122845,6 +122985,50 @@ NcbiTaxonPickerModal { align: center middle; }
         "cancel", "focus_next", "noop",
     }
 
+    def _focused_text_widget_owns(self, action: str) -> bool:
+        """Would running `action` steal a key the focused TEXT BOX binds?
+
+        `priority=True` makes an App-level binding run BEFORE the focused
+        widget's own, which is what every map/panel shortcut wants — and
+        exactly wrong for the one text box on the main screen. The library
+        search `Input` binds `home`, `end`, `delete`, `ctrl+a`, `ctrl+u` and
+        `ctrl+c` for itself; six App bindings claimed the same keys with
+        priority, so typing in the search box could not move to the start of
+        the line, forward-delete a character, select the text, clear the
+        line, or copy it — and `Delete` instead opened the *delete this
+        plasmid* confirm ([INV-245]). `_seq_jump_row_edge` had already
+        documented the intended rule ("focus is on a widget that should keep
+        its own Home/End semantics") and enforced it one layer too late: the
+        action no-opped, but the keystroke was already spent, so the Input
+        never saw it.
+
+        Returning False here disables the binding for that keypress, which
+        is what lets the key fall through to the focused widget.
+
+        Scoped to `Input` / `TextArea` deliberately: a non-text widget that
+        binds a key an App shortcut also claims is a real design decision,
+        and `priority=True` is how this app expresses it. Only a *text* box
+        has a prior claim on its own editing keys. The owned-key set is read
+        from the focused widget's own `BINDINGS` rather than hard-coded, so
+        a Textual upgrade that rebinds a text key moves this with it.
+
+        Yields only when EVERY priority key for the action is one the text
+        box owns — i.e. when the action has no other way in. `ctrl+u` is why:
+        it shares `capture_ui_snapshot` with `alt+d` and `f9`, and keying
+        this on the action alone disabled all three while the search box had
+        focus. The UI-snapshot capture is also a deliberate global (it has an
+        `on_key` fallback precisely so a focused Input cannot swallow it), so
+        yielding `ctrl+u` would have deleted the line AND still fired the
+        snapshot. An action reachable by a key no text box wants keeps its
+        binding; only the single-route editing keys step aside."""
+        focused = self.focused
+        if focused is None or not isinstance(focused, (Input, TextArea)):
+            return False
+        keys = _priority_binding_keys_for_action(type(self), action)
+        if not keys:
+            return False
+        return keys <= _widget_self_bound_keys(type(focused))
+
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         """Textual calls this before executing any App-level binding action.
 
@@ -122852,11 +123036,16 @@ NcbiTaxonPickerModal { align: center middle; }
         we suppress all app-level actions EXCEPT quit. Screen-level bindings
         (defined on the pushed Screen itself) are unaffected — they go
         through the Screen's own check_action, not this one.
+
+        On the main screen a focused text box keeps its own editing keys —
+        see `_focused_text_widget_owns`.
         """
         if action in self._ALWAYS_ALLOWED_ACTIONS:
             return True
         # If we're NOT on the default (main) screen, block the action.
         if self.screen.id != "_default":
+            return False
+        if self._focused_text_widget_owns(action):
             return False
         return True
 
@@ -123820,20 +124009,57 @@ NcbiTaxonPickerModal { align: center middle; }
             # a "place a cursor" hint when there's nothing to act on.
             self._open_seq_edit_dialog(prefer="delete")
             return
-        feat = pm._feats[pm.selected_idx]
+        self._delete_feature_at(pm.selected_idx)
+
+    def _delete_feature_at(self, idx: int) -> bool:
+        """Remove the annotation at map index `idx`. Returns True if it went.
+
+        THE one removal path: the `Delete` key routes here via
+        `action_delete_feature`, and so does the feature editor's **Delete**
+        button via `_apply_feature_delete` (issues #35 / #36). Keeping them
+        on one function is what stops the button and the keystroke drifting
+        apart — the same reason the LibraryPanel's `−` button shares its
+        keyboard route.
+
+        `idx` indexes `PlasmidMap._feats`, NOT `record.features`: the two
+        differ by every non-indexable feature (`source`, a `?` endpoint),
+        which is exactly the off-by-one that once made Delete remove a
+        DIFFERENT annotation than the one clicked — see
+        `_feat_is_map_indexed`. `_rebuild_record_without_feature` does that
+        translation; the bounds check here is against the map's list."""
+        try:
+            pm = self.query_one("#plasmid-map", PlasmidMap)
+        except NoMatches:
+            return False
+        if idx < 0 or idx >= len(pm._feats):
+            # Reachable from the editor: a canvas reload between opening the
+            # modal and pressing Delete can shrink the list under us. The
+            # `_guard_callback` wrapper catches a reload of a DIFFERENT
+            # record; this catches the same record losing features.
+            self.notify(
+                "That annotation is no longer on the canvas — "
+                "nothing was deleted.",
+                severity="warning",
+            )
+            return False
+        feat = pm._feats[idx]
         label = feat.get("label") or feat.get("type", "feature")
         self._push_undo()
-        new_record = self._rebuild_record_without_feature(pm.selected_idx)
+        new_record = self._rebuild_record_without_feature(idx)
         if new_record is None:
             # _rebuild_record_without_feature returns None when there's
             # no current record — should be unreachable from this entry
             # point (selected_idx is only valid with a loaded record)
             # but the guard makes pyright happy and avoids an
-            # AttributeError if the invariant ever slips.
-            return
+            # AttributeError if the invariant ever slips. Drop the undo
+            # snapshot we just pushed so Ctrl+Z doesn't rewind a step
+            # that never happened.
+            self._pop_undo_silently()
+            return False
         sp = self.query_one("#seq-panel", SequencePanel)
         self._apply_snapshot(str(new_record.seq), sp._cursor_pos, new_record)
         self.notify(f"Deleted '{label}'  (Ctrl+Z to undo)", markup=False)
+        return True
 
     def _record_is_circular(self) -> bool:
         """Is the LOADED MOLECULE circular?
@@ -131194,6 +131420,9 @@ NcbiTaxonPickerModal { align: center middle; }
         if action == "ungroup":
             self._apply_feature_ungroup(payload)
             return
+        if action == "delete":
+            self._apply_feature_delete(payload)
+            return
         if action == "save_group_as_entry":
             self._apply_save_group_as_entry(payload)
             return
@@ -131744,6 +131973,21 @@ NcbiTaxonPickerModal { align: center middle; }
             self.notify("Group operation didn't stamp any "
                           "features (idx mismatch?).",
                          severity="warning")
+
+    def _apply_feature_delete(self, payload: dict) -> None:
+        """`FeatureEditModal`'s **Delete** button (issues #35 / #36).
+
+        Routes to `_delete_feature_at`, the same function the `Delete` key
+        uses, so the button cannot acquire its own semantics. Group members
+        are removed one at a time here exactly as the key removes them — the
+        editor's *Ungroup* button is how a group is taken apart, and
+        inventing a second group rule behind a Delete button would surprise
+        anyone who had learnt the keyboard one."""
+        try:
+            idx = int(payload.get("idx", -1))
+        except (TypeError, ValueError):
+            return
+        self._delete_feature_at(idx)
 
     def _apply_feature_ungroup(self, payload: dict) -> None:
         """Drop the `feature_group` qualifier. Scope is either:

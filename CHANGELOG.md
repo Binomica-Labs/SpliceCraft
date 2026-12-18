@@ -14,6 +14,41 @@
 
 ---
 
+## [1.3.26] — 2026-12-18
+
+### Bug fixes
+
+- **Typing in the library search box could offer to delete a plasmid.**
+  Pressing forward-`Delete` while typing a plasmid name didn't delete a
+  character — it opened the *delete this plasmid* confirmation. Five more keys
+  were taken the same way: `Home` and `End` moved the plasmid map instead of
+  the text cursor, `Ctrl+A` selected the whole sequence instead of the search
+  text, `Ctrl+C` copied the DNA instead of what you had typed, and `Ctrl+U`
+  didn't clear the line. The search box now keeps its own editing keys, and
+  every one of those shortcuts still works everywhere else. (`Ctrl+U` and `F9`
+  still take a UI snapshot from anywhere, on purpose.)
+
+### New features
+
+- **The feature editor has a Delete button.** Press `Enter` on a feature and
+  there's now a **Delete** next to Cancel: the annotation goes, the DNA is
+  untouched, and `Ctrl+Z` puts it back — the same thing the `Delete` key does,
+  but reachable without one. Two people in a row concluded SpliceCraft
+  couldn't remove annotations at all, and both went looking in this dialog
+  first.
+
+### Documentation
+
+- **`Delete` is `Fn`+`Delete` on a Mac, and the help now says so.** The key
+  labelled *Delete* on a MacBook is backspace, which the app reads as a
+  different key — so the documented way to remove an annotation did nothing,
+  silently, with no button or menu to fall back on. The `?` overlay, the
+  README, `docs/features.md` and `docs/keybindings.md` all name the right key,
+  and the overlay's macOS section explains it. Full-size Apple keyboards have
+  a separate forward-delete that works on its own. Thanks to **@funnirudh**
+  for working out the cause and writing it up (issue #36), and to
+  **@ukleiner** for issue #35, which was the same wall from the other side.
+
 ## [1.3.25] — 2026-12-18
 
 ### Bug fixes

@@ -44,7 +44,11 @@ What you can do without leaving the terminal.
   the cursor onto its row in the **Features** sidebar — and press
   `Delete`; `Ctrl+Z` restores it. With no feature selected, `Delete`
   opens the base-edit dialog instead, so DNA can't be removed while
-  aiming at a label.
+  aiming at a label. **On a Mac keyboard `Delete` is `Fn`+`Delete`** —
+  the key labelled *Delete* sends backspace, which the app reads as a
+  different key (full-size Apple keyboards have a separate `⌦` that
+  works on its own). `Enter` on the feature opens the editor, whose
+  **Delete** button does the same thing without depending on a keycap.
 - **Annotating from a library or the presets** previews every
   sequence match before anything lands, and the preview is a
   **picker**: `Space` ticks the row under the cursor and **Apply

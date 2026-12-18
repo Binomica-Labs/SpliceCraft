@@ -3520,3 +3520,234 @@ class TestFeatureEditKeepsPartialEnds:
             await _settle_w9(pilot)
             after = str(app._current_record.features[0].location)
         assert after == before, (res, before, after)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Issues #35 + #36 — the feature editor's Delete button
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _record_with_a_source_feature():
+    """A record whose FIRST feature is non-indexable.
+
+    `PlasmidMap._feats` skips `source` but `record.features` keeps it, so a
+    handler that counts one list against the other is off by one — the bug
+    that once made Delete remove a DIFFERENT annotation than the one clicked
+    (`_feat_is_map_indexed`). Any new removal path has to be tested against
+    that shape, not just against a clean record."""
+    from Bio.Seq import Seq
+    from Bio.SeqRecord import SeqRecord
+    from Bio.SeqFeature import SeqFeature, FeatureLocation
+    r = SeqRecord(Seq("ACGT" * 150), id="srcRec", name="srcRec",
+                  annotations={"molecule_type": "DNA", "topology": "circular"})
+    r.features = [
+        SeqFeature(FeatureLocation(0, 600, strand=1), type="source",
+                   qualifiers={"organism": ["synthetic construct"]}),
+        SeqFeature(FeatureLocation(10, 60, strand=1), type="CDS",
+                   qualifiers={"label": ["alpha"]}),
+        SeqFeature(FeatureLocation(100, 150, strand=1), type="promoter",
+                   qualifiers={"label": ["beta"]}),
+        SeqFeature(FeatureLocation(200, 260, strand=-1), type="terminator",
+                   qualifiers={"label": ["gamma"]}),
+    ]
+    return r
+
+
+def _labels_of(record):
+    return [f.qualifiers.get("label", [""])[0] for f in record.features]
+
+
+class TestFeatureEditDeleteButton:
+    """Issues #35 (ukleiner) and #36 (funnirudh) — two reporters in a row
+    concluded that removing an annotation wasn't implemented. One searched
+    the README for "remove"/"delete" and found nothing; the other pressed
+    the key labelled *Delete* on a MacBook, which sends backspace rather
+    than forward-delete, and got silence.
+
+    The gesture worked the whole time. What was missing was any route to it
+    that isn't a keystroke: the feature editor — where both reporters looked
+    first — offered only Edit / Save / Cancel. A button can't be swallowed
+    by a terminal, a keyboard layout or a keycap, which is why the fix is a
+    button and NOT a `backspace` alias (on a legacy terminal `Ctrl+H`, the
+    advertised History shortcut, arrives as `backspace` too — see
+    `test_keybinding_terminal_safety.py`).
+    """
+
+    async def test_the_button_is_there_in_view_mode(self):
+        """Where the reporters looked, enabled, and marked destructive."""
+        from textual.widgets import Button
+
+        app = sc.PlasmidApp()
+        async with app.run_test(size=TERMINAL_SIZE) as pilot:
+            await _settle_w9(pilot)
+            app._apply_record(sc._make_demo_record())
+            await _settle_w9(pilot)
+            app._open_feature_editor(0)
+            await _settle_w9(pilot, 6)
+            assert isinstance(app.screen, sc.FeatureEditModal), (
+                type(app.screen).__name__)
+            btn = app.screen.query_one("#btn-featedit-delete", Button)
+            assert str(btn.label) == "Delete", btn.label
+            assert btn.variant == "error", btn.variant
+            assert not btn.disabled, "Delete is disabled in view mode"
+            app.exit()
+
+    async def test_pressing_it_dismisses_with_a_delete_action(self):
+        """The payload `_apply_feature_edit` dispatches on."""
+        from textual.widgets import Button
+
+        app = sc.PlasmidApp()
+        got: "list[object]" = []
+        async with app.run_test(size=TERMINAL_SIZE) as pilot:
+            await _settle_w9(pilot)
+            app._apply_record(sc._make_demo_record())
+            await _settle_w9(pilot)
+            pm = app.query_one("#plasmid-map", sc.PlasmidMap)
+            feat = pm._feats[1]
+            app.push_screen(
+                sc.FeatureEditModal(1, feat, pm._total or 1000),
+                callback=got.append)
+            await _settle_w9(pilot, 6)
+            app.screen.query_one("#btn-featedit-delete", Button).press()
+            await _settle_w9(pilot, 6)
+        assert got == [{"action": "delete", "idx": 1}], got
+
+    async def test_it_removes_the_annotation_and_not_the_dna(self):
+        """The whole point of the gesture: the label goes, the bases stay,
+        and one Ctrl+Z puts it back."""
+        from textual.widgets import Button
+
+        app = sc.PlasmidApp()
+        async with app.run_test(size=TERMINAL_SIZE) as pilot:
+            await _settle_w9(pilot)
+            app._apply_record(sc._make_demo_record())
+            await _settle_w9(pilot)
+            pm = app.query_one("#plasmid-map", sc.PlasmidMap)
+            target = pm._feats[1].get("label")
+            bases = str(app._current_record.seq)
+            n = len(app._current_record.features)
+
+            app._open_feature_editor(1)
+            await _settle_w9(pilot, 6)
+            app.screen.query_one("#btn-featedit-delete", Button).press()
+            await _settle_w9(pilot, 8)
+
+            assert len(app._current_record.features) == n - 1, _labels_of(
+                app._current_record)
+            assert target not in _labels_of(app._current_record), target
+            assert str(app._current_record.seq) == bases, "DNA changed"
+            assert len(app.screen_stack) == 1, (
+                f"modal still up: {type(app.screen).__name__}")
+
+            await pilot.press("ctrl+z")
+            await _settle_w9(pilot, 6)
+            assert len(app._current_record.features) == n, "undo failed"
+            assert target in _labels_of(app._current_record), target
+            app.exit()
+
+    async def test_it_deletes_the_feature_the_user_opened(self):
+        """Not its neighbour. `_feats` skips the `source` feature that
+        `record.features` keeps, so the index needs translating — the
+        off-by-one that once removed the wrong annotation."""
+        from textual.widgets import Button
+
+        app = sc.PlasmidApp()
+        async with app.run_test(size=TERMINAL_SIZE) as pilot:
+            await _settle_w9(pilot)
+            app._apply_record(_record_with_a_source_feature())
+            await _settle_w9(pilot)
+            pm = app.query_one("#plasmid-map", sc.PlasmidMap)
+            assert [f.get("label") for f in pm._feats] == [
+                "alpha", "beta", "gamma"], [f.get("label") for f in pm._feats]
+
+            app._open_feature_editor(1)          # "beta", the middle one
+            await _settle_w9(pilot, 6)
+            app.screen.query_one("#btn-featedit-delete", Button).press()
+            await _settle_w9(pilot, 8)
+
+            # "beta" went; the untouched `source` feature still leads the
+            # list (it carries `organism`, not `label`, hence the "").
+            assert [(f.type, _labels_of(app._current_record)[i])
+                    for i, f in enumerate(app._current_record.features)] == [
+                ("source", ""), ("CDS", "alpha"), ("terminator", "gamma")], (
+                    [(f.type, f.qualifiers)
+                     for f in app._current_record.features])
+            app.exit()
+
+    async def test_it_refuses_mid_edit_instead_of_discarding_the_form(self):
+        """Matches Group / Ungroup: typing a new label and then hitting
+        Delete must not throw the edit away silently."""
+        from textual.widgets import Button
+
+        app = sc.PlasmidApp()
+        async with app.run_test(size=TERMINAL_SIZE) as pilot:
+            await _settle_w9(pilot)
+            app._apply_record(sc._make_demo_record())
+            await _settle_w9(pilot)
+            n = len(app._current_record.features)
+            app._open_feature_editor(1)
+            await _settle_w9(pilot, 6)
+            screen = app.screen
+            screen.query_one("#btn-featedit-edit", Button).press()
+            await _settle_w9(pilot, 4)
+            screen.query_one("#btn-featedit-delete", Button).press()
+            await _settle_w9(pilot, 4)
+            assert isinstance(app.screen, sc.FeatureEditModal), (
+                "mid-edit Delete dismissed the editor")
+            assert len(app._current_record.features) == n, "deleted mid-edit"
+            app.exit()
+
+    async def test_a_stale_index_says_so_rather_than_deleting_a_neighbour(
+            self):
+        """A canvas reload between opening the editor and pressing Delete
+        can shrink `_feats`. Out of range must notify, never fall through
+        onto whatever now sits at that index."""
+        app = sc.PlasmidApp()
+        notes: "list[str]" = []
+        async with app.run_test(size=TERMINAL_SIZE) as pilot:
+            await _settle_w9(pilot)
+            app._apply_record(sc._make_demo_record())
+            await _settle_w9(pilot)
+            n = len(app._current_record.features)
+            app.notify = lambda msg, **kw: notes.append(str(msg))  # type: ignore[assignment]
+            app._apply_feature_delete({"action": "delete", "idx": 99})
+            await _settle_w9(pilot)
+            assert len(app._current_record.features) == n, "deleted something"
+            assert any("no longer on the canvas" in m for m in notes), notes
+            app.exit()
+
+    async def test_a_non_integer_idx_is_ignored(self):
+        app = sc.PlasmidApp()
+        async with app.run_test(size=TERMINAL_SIZE) as pilot:
+            await _settle_w9(pilot)
+            app._apply_record(sc._make_demo_record())
+            await _settle_w9(pilot)
+            n = len(app._current_record.features)
+            for bad in ({"action": "delete"}, {"action": "delete",
+                                               "idx": "beta"},
+                        {"action": "delete", "idx": None}):
+                app._apply_feature_delete(bad)
+                await _settle_w9(pilot, 1)
+            assert len(app._current_record.features) == n, _labels_of(
+                app._current_record)
+            app.exit()
+
+    async def test_the_button_and_the_delete_key_share_one_path(self):
+        """`_delete_feature_at` is the single entry point, so the two
+        gestures cannot drift apart."""
+        app = sc.PlasmidApp()
+        calls: "list[int]" = []
+        async with app.run_test(size=TERMINAL_SIZE) as pilot:
+            await _settle_w9(pilot)
+            app._apply_record(sc._make_demo_record())
+            await _settle_w9(pilot)
+            app._delete_feature_at = lambda idx: (calls.append(idx)  # type: ignore[assignment]
+                                                  or True)
+            pm = app.query_one("#plasmid-map", sc.PlasmidMap)
+            pm.selected_idx = 2
+            app.set_focus(pm)
+            await _settle_w9(pilot)
+            await pilot.press("delete")
+            await _settle_w9(pilot)
+            app._apply_feature_delete({"action": "delete", "idx": 2})
+            await _settle_w9(pilot)
+        assert calls == [2, 2], calls

@@ -33,7 +33,7 @@ can drag-select a combo to copy).
 | `Alt+Shift+C` | Capture selection / feature → Feature library |
 | `Ctrl+P`       | Primer Design workbench                      |
 | `Enter`        | Highlight the feature enclosing the seq cursor |
-| `Delete`       | Context-aware delete (feature or library entry) |
+| `Delete`       | Context-aware delete (feature or library entry). **Forward** delete — on a Mac keyboard that is `Fn`+`Delete` |
 | `Ctrl+Z`       | Undo — the sequence editor, or (when it has nothing left and the library has focus) the last plasmid delete |
 | `Ctrl+Y`       | Redo (`Ctrl+Shift+Z` also works on terminals that report it) |
 | `Ctrl+C`       | Copy selection (top strand 5'→3', or AA when CDS highlighted) |
@@ -117,6 +117,16 @@ binding doesn't reach the app:
   shows what is active). Setting `left`/`right` dedicates one Option key
   to Alt and leaves the other composing characters. The `?` overlay
   shows this note in-app when running on macOS.
+- **macOS:** `Delete` means **forward** delete (`\x1b[3~`), which a MacBook
+  keyboard sends as **`Fn`+`Delete`** — the key labelled *Delete* is
+  backspace (0x7f) and the app reads it as a different key. Full-size Apple
+  keyboards have a separate `⌦` that works on its own. Most bindings fail
+  loudly enough to notice; this one is silent, which is why removing an
+  annotation read as unimplemented to two separate reporters (issues #35,
+  #36). Routes that don't depend on the keycap: `Enter` on the feature →
+  the editor's **Delete** button, or `splicecraft-cli delete-feature <idx>`.
+  `backspace` is deliberately NOT an alias for it — `Ctrl+H` arrives as
+  backspace on these same terminals, and it is the History shortcut.
 
 See `RELEASE_CHECKLIST.md` for the per-terminal smoke matrix the
 maintainer runs before each release.

@@ -457,3 +457,286 @@ class TestFindFeatureReachesEveryTerminal:
         mac = sc._HELP_MACOS_ALT_MD
         assert "Ctrl+/" in mac and "Ctrl+_" in mac, mac
         assert "Find feature" in mac, mac
+
+
+class TestFocusedTextBoxKeepsItsEditingKeys:
+    """Issue #36 (funnirudh) — `Delete` on a MacBook is backspace, so the
+    documented annotation-delete gesture did nothing and read as a missing
+    feature. Aliasing `backspace` onto the same action is the fix, and
+    checking what it would collide with turned up [INV-245]: six App-level
+    `priority=True` bindings were swallowing keystrokes aimed at the library
+    search box, the one text input on the main screen.
+
+    `priority=True` runs an App binding BEFORE the focused widget's own,
+    which is what every map/panel shortcut wants. `Input` binds `home`,
+    `end`, `delete`, `ctrl+a`, `ctrl+u` and `ctrl+c` for itself — comma-
+    joined (`"home,ctrl+a"`, `"delete,ctrl+d"`), which is why a test
+    comparing `binding.key` to a bare name never saw the clash. So typing a
+    plasmid name could not jump to the start of the line, forward-delete a
+    character, select the text or copy it, and `Delete` opened the *delete
+    this plasmid* confirm instead.
+
+    `_seq_jump_row_edge` had already written the intended rule down —
+    "focus is on a widget that should keep its own Home/End semantics
+    (DataTable, Input, the PlasmidMap)" — and enforced it one layer too
+    late: the action no-opped, but the keystroke was already spent.
+    """
+
+    def _app(self, monkeypatch):
+        monkeypatch.setattr(sc.PlasmidApp, "_skip_seed", True)
+        monkeypatch.setattr(sc.PlasmidApp, "_skip_splash", True)
+        return sc.PlasmidApp()
+
+    # ── the mechanism ────────────────────────────────────────────────────
+
+    def test_binding_key_names_expands_the_comma_form(self):
+        """The bug's root: one Binding can carry several keys."""
+        assert sc._binding_key_names("home,ctrl+a") == {"home", "ctrl+a"}
+        assert sc._binding_key_names("delete") == {"delete"}
+        assert sc._binding_key_names(None) == frozenset()
+        assert sc._binding_key_names("") == frozenset()
+
+    def test_the_search_box_is_seen_to_own_the_inherited_input_keymap(self):
+        """`_SearchInput` declares no BINDINGS of its own — the editing keys
+        come from `Input` up the MRO, and are read from Textual rather than
+        written down here."""
+        from splicecraft_widgets import _SearchInput
+        owned = sc._widget_self_bound_keys(_SearchInput)
+        for key in ("home", "end", "delete", "backspace", "ctrl+a",
+                    "ctrl+u", "ctrl+c"):
+            assert key in owned, f"{key} missing from {sorted(owned)}"
+
+    def test_only_single_route_actions_step_aside(self):
+        """An action reachable by a key no text box wants keeps its binding.
+        `capture_ui_snapshot` is the case: `ctrl+u` collides, `alt+d` and
+        `f9` do not, and it is a deliberate global besides (it carries an
+        `on_key` fallback so a focused Input cannot swallow it)."""
+        keys = sc._priority_binding_keys_for_action(
+            sc.PlasmidApp, "capture_ui_snapshot")
+        assert {"ctrl+u", "alt+d", "f9"} <= keys, sorted(keys)
+        for action, want in (("delete_feature", {"delete"}),
+                             ("reset_origin", {"home"}),
+                             ("end_of_row", {"end"}),
+                             ("select_all", {"ctrl+a"}),
+                             ("copy_selection", {"ctrl+c"})):
+            got = sc._priority_binding_keys_for_action(sc.PlasmidApp, action)
+            assert got == want, f"{action}: {sorted(got)} != {sorted(want)}"
+
+    def test_non_priority_bindings_are_not_mapped(self):
+        """Only `priority=True` bindings can steal a keystroke from the
+        focused widget, so only those are mapped. A non-priority binding is
+        already checked second and must not be treated as a threat."""
+        class _Fake:
+            BINDINGS = [
+                Binding("home", "prio_action", "", priority=True),
+                Binding("end", "polite_action", "", priority=False),
+            ]
+        assert sc._priority_binding_keys_for_action(
+            _Fake, "prio_action") == {"home"}
+        assert sc._priority_binding_keys_for_action(
+            _Fake, "polite_action") == frozenset()
+
+    # ── the behaviour ────────────────────────────────────────────────────
+
+    @pytest.mark.asyncio
+    async def test_the_search_box_keeps_its_own_editing_keys(
+            self, monkeypatch):
+        """Type a plasmid name, then edit it. Each key must change the TEXT
+        and fire no app action."""
+        from textual.widgets import Input
+
+        app = self._app(monkeypatch)
+        fired: "list[str]" = []
+        # from 'pUC19' with the cursor after 'pU':
+        cases = {
+            "delete":    ("pU19",  2),   # forward-delete the 'C'
+            "home":      ("pUC19", 0),
+            "end":       ("pUC19", 5),
+            "ctrl+a":    ("pUC19", 0),   # Input binds "home,ctrl+a"
+            "backspace": ("pC19",  1),   # must not delete an annotation
+        }
+        async with app.run_test(size=(140, 50)) as pilot:
+            await pilot.pause()
+            for name in ("delete_feature", "reset_origin", "end_of_row",
+                         "select_all", "copy_selection"):
+                monkeypatch.setattr(
+                    app, f"action_{name}",
+                    (lambda n: lambda *a, **k: fired.append(n))(name),
+                    raising=False)
+            search = app.query_one("#lib-search", Input)
+            for key, (want_text, want_cursor) in cases.items():
+                app.set_focus(search)
+                await pilot.pause()
+                search.value = "pUC19"
+                search.cursor_position = 2
+                await pilot.pause()
+                fired.clear()
+                await pilot.press(key)
+                await pilot.pause()
+                assert search.value == want_text, (
+                    f"{key}: search box reads {search.value!r}, "
+                    f"expected {want_text!r}")
+                assert search.cursor_position == want_cursor, (
+                    f"{key}: cursor at {search.cursor_position}, "
+                    f"expected {want_cursor}")
+                assert not fired, (
+                    f"{key} fired {fired} while the search box had focus")
+            app.exit()
+
+    @pytest.mark.asyncio
+    async def test_delete_in_the_search_box_does_not_offer_to_delete_a_plasmid(
+            self, monkeypatch):
+        """The sharpest edge of [INV-245]: `delete_feature` routes to the
+        library when focus is in the library, so forward-delete while typing
+        put a *delete this plasmid* confirm on screen."""
+        from textual.widgets import Input
+
+        app = self._app(monkeypatch)
+        async with app.run_test(size=(140, 50)) as pilot:
+            await pilot.pause()
+            search = app.query_one("#lib-search", Input)
+            app.set_focus(search)
+            await pilot.pause()
+            search.value = "pUC19"
+            search.cursor_position = 2
+            await pilot.pause()
+            depth = len(app.screen_stack)
+            await pilot.press("delete")
+            await pilot.pause()
+            assert len(app.screen_stack) == depth, (
+                f"forward-delete opened {type(app.screen).__name__}")
+            assert search.value == "pU19", search.value
+            app.exit()
+
+    @pytest.mark.asyncio
+    async def test_a_deliberate_global_still_fires_from_the_search_box(
+            self, monkeypatch):
+        """The UI-snapshot capture is diagnostic and must work from
+        anywhere — including mid-typing, which is where a user reporting a
+        rendering bug actually presses it."""
+        from textual.widgets import Input
+
+        app = self._app(monkeypatch)
+        fired: "list[str]" = []
+        async with app.run_test(size=(140, 50)) as pilot:
+            await pilot.pause()
+            monkeypatch.setattr(
+                app, "action_capture_ui_snapshot",
+                lambda *a, **k: fired.append("snap"), raising=False)
+            search = app.query_one("#lib-search", Input)
+            for key in ("ctrl+u", "alt+d"):
+                app.set_focus(search)
+                await pilot.pause()
+                fired.clear()
+                await pilot.press(key)
+                await pilot.pause()
+                assert fired == ["snap"], f"{key} did not capture: {fired}"
+            app.exit()
+
+    @pytest.mark.asyncio
+    async def test_the_map_still_gets_every_app_shortcut(self, monkeypatch):
+        """The other half of the fix: yielding to a text box must not cost
+        the map its shortcuts."""
+        app = self._app(monkeypatch)
+        fired: "list[str]" = []
+        want = {"delete": "delete_feature", "home": "reset_origin",
+                "end": "end_of_row", "ctrl+a": "select_all",
+                "ctrl+u": "capture_ui_snapshot",
+                "ctrl+c": "copy_selection"}
+        async with app.run_test(size=(140, 50)) as pilot:
+            await pilot.pause()
+            for name in set(want.values()):
+                monkeypatch.setattr(
+                    app, f"action_{name}",
+                    (lambda n: lambda *a, **k: fired.append(n))(name),
+                    raising=False)
+            pm = app.query_one("#plasmid-map", sc.PlasmidMap)
+            for key, action in want.items():
+                app.set_focus(pm)
+                await pilot.pause()
+                fired.clear()
+                await pilot.press(key)
+                await pilot.pause()
+                assert fired == [action], (
+                    f"{key} on the map fired {fired}, expected [{action!r}]")
+            app.exit()
+
+
+class TestMacDeleteKeyIsNotAliased:
+    """Issue #36, the tempting wrong fix. Aliasing `backspace` onto
+    `delete_feature` would make the key LABELLED *Delete* on a MacBook
+    delete an annotation — and would also arm `Ctrl+H`, the advertised
+    History alias, to do the same thing.
+
+    Both send the SAME key name on every terminal without the Kitty
+    keyboard protocol: the Mac Delete key is 0x7f and `Ctrl+H` is 0x08, and
+    Textual names both `backspace` ([PIT-14]). Pressing a key *name*
+    through the pilot cannot see this, so the proof starts from the bytes
+    ([INV-241]). The documented answer is the macOS note in the `?` overlay
+    plus the feature editor's Delete button, neither of which depends on
+    which byte a keycap happens to send.
+    """
+
+    def test_ctrl_h_and_the_mac_delete_key_are_the_same_key_name(self):
+        """The killing number behind the refusal."""
+        from textual._xterm_parser import XTermParser
+
+        def names(data: str) -> "list[str]":
+            return [getattr(e, "key", "") for e in XTermParser().feed(data)]
+
+        assert names("\x08") == ["backspace"], "Ctrl+H"
+        assert names("\x7f") == ["backspace"], "Mac Delete keycap"
+        assert names("\x1b[3~") == ["delete"], "Fn+Delete / full-size ⌦"
+
+    def test_backspace_is_not_bound_to_a_record_changing_action(self):
+        """Guard the refusal: no App binding may put `backspace` on an
+        action that edits the loaded record."""
+        destructive = {"delete_feature", "delete_selection_forward",
+                       "delete_selection_backward", "edit_seq"}
+        for binding in sc.PlasmidApp.BINDINGS:
+            if "backspace" in sc._binding_key_names(
+                    getattr(binding, "key", None)):
+                assert binding.action not in destructive, (
+                    f"backspace is bound to {binding.action!r}; on a legacy "
+                    f"terminal Ctrl+H arrives as backspace, so the History "
+                    f"alias would run it ([PIT-14])")
+
+    def test_history_is_still_reachable_without_the_kitty_protocol(self):
+        """The other side of the same coin — Ctrl+H is only ever a bonus."""
+        keys = _action_keys(sc.PlasmidApp).get("show_history", set())
+        assert "f6" in keys, sorted(keys)
+
+    def test_the_shared_help_row_carries_the_mac_caveat(self):
+        """Issue #36 asked for exactly this: the `Delete` row is where
+        someone looking up the annotation gesture lands, and it has to be
+        true on the platform they are reading it on. It names the editor
+        button too, since that is what works when a keycap does not."""
+        row = next(ln for ln in sc._HELP_BODY_MD.splitlines()
+                   if ln.startswith("| `Delete` |"))
+        assert "Fn`+`Delete" in row, row
+        assert "backspace" in row, row
+        assert "Delete** button" in row, row
+        # The platform-gated section is appended, not interpolated — the
+        # shared row must stand on its own on Linux and Windows.
+        assert "see below" not in row.lower(), row
+
+    def test_the_macos_section_explains_the_delete_keycap(self):
+        mac = sc._HELP_MACOS_ALT_MD
+        assert "Fn`+`Delete" in mac, mac
+        assert "⌦" in mac, "the full-size Apple keyboard's own forward-delete"
+        assert "Ctrl+H" in mac, "why backspace is not an alias"
+
+    def test_the_macos_section_only_renders_on_darwin(self):
+        """Issue #32's platform gate, reused. The one-line caveat DOES stay
+        in the shared `Delete` row on every platform — #36 asked for it
+        there, it is where someone looking the gesture up lands, and
+        "on a Mac this is Fn+Delete" is harmless to read on Linux. What is
+        gated is the section that explains it at length."""
+        heading = "### macOS — `Delete` is `Fn`+`Delete`"
+        assert heading in sc._help_body_for_platform("darwin")
+        for plat in ("linux", "win32"):
+            body = sc._help_body_for_platform(plat)
+            assert heading not in body, plat
+            assert "⌦" not in body, plat
+            # …but the row itself is there, on every platform.
+            assert "Fn`+`Delete" in body, plat

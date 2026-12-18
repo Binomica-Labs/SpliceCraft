@@ -126,11 +126,14 @@ preview lists every match: **Space** ticks the row under the cursor, then
 sometimes offer a call that is correct but not how you annotate that region.
 **Apply all** always means all. To **remove an annotation without touching the
 DNA**, select the feature — click it on the map, or move the cursor onto its
-row in the **Features** sidebar on the right — and press **Delete**. The
-annotation goes, the bases stay, and **Ctrl+Z** puts it back. (With no feature
-selected, **Delete** opens the base-edit dialog instead, so you can never
-delete DNA by accident while aiming at a label.) **Enter** on a Features row
-opens the editor if you'd rather change a feature than drop it.
+row in the **Features** sidebar on the right — and press **Delete**, or press
+**Enter** to open the editor and click its **Delete** button. The annotation
+goes, the bases stay, and **Ctrl+Z** puts it back. (With no feature selected,
+**Delete** opens the base-edit dialog instead, so you can never delete DNA by
+accident while aiming at a label.) **On a Mac** `Delete` means **`Fn`+`Delete`**:
+the key labelled *Delete* is backspace, which the app reads as a different key —
+the editor's button works whatever your keyboard does. **Enter** on a Features
+row opens the editor if you'd rather change a feature than drop it.
 
 **Ctrl+F** finds a subsequence fuzzily on both strands; **Ctrl+/** (or
 **Ctrl+_**, the key to use where Ctrl+/ doesn't arrive, as macOS Terminal.app
