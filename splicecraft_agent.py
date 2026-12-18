@@ -87,7 +87,7 @@ from splicecraft_cassette import (_CASSETTE_ELEMENTS, _CASSETTE_MAX_REPEAT_HITS,
 from splicecraft_seqanalysis import (_classify_part_from_plasmid, _check_acceptor_vector, _plan_chromosome_segments, _SEGMENT_STRATEGIES, _ev_frag_input_features, _find_orfs, _fragment_has_backbone_marker, _synthesis_lint, _fragment_backbone_marker_labels, _predict_transcript, _map_transcription)
 from splicecraft_util import (_iso_instant, _variant_group_key, _PLASMID_STATUS_VALUES, _check_export_extension, _feat_bounds, _feat_label, _feat_spans, _feature_traversal, _phred_in_alignment_frame, _read_rotation_in_rows, _normalize_collection_name, _notify_save_failure, _primer_tm_safe, _degenerate_tm_bracket, _record_is_circular, _safe_color_for_write, _sanitize_feat_type, _sanitize_gel_id, _sanitize_label, _sanitize_note, _sanitize_path, _scrub_path)
 from splicecraft_widgets import (_PLASMID_STATUS_COLORS)
-from splicecraft_backup import (_AGENT_BACKUP_LABELS, _PRE_UPDATE_NAME_RE, _export_migrate_archive, _list_recoverable_backups, _resolve_backup_label, _restore_from_backup, _restore_pre_update_snapshot)
+from splicecraft_backup import (_AGENT_BACKUP_LABELS, _PRE_UPDATE_NAME_RE, _export_migrate_archive, _list_recoverable_backups, _resolve_backup_label, _restore_from_backup, _restore_pre_update_snapshot, _restore_settings_preserving_trust)
 from splicecraft_biology import (_covered_identity, _phred_trim_bounds, _read_extent_for, _read_is_clipped, _pos_in_spans, _variant_gate_pos, _digest_with_enzymes, _enzyme_aliases, _enzyme_site_methylation_targets, _methylated_base_positions, _enzyme_cuts, _enzyme_resolve_one, _enzyme_signature, _resolve_enzyme_names, _scan_restriction_sites)
 from splicecraft_cloning import (_PCR_AMPLICON_HARD_CAP, _PCR_DEFAULT_MAX_AMPLICON, _PCR_MAX_AMPLICONS, _PCR_MAX_PRIMER_LEN, _PCR_MAX_TEMPLATE_BP, _PCR_MIN_PRIMER_LEN, _build_synthesis_l0_fragment, _design_gb_primers, _entry_vector_acceptor_overhangs, _grammar_position_by_type, _insilico_pcr_amplicons, _l0_part_from_syn_fragment)
 from splicecraft_dataaccess import (_active_enzyme_resolution, _agent_scan_library_for_key, _find_collection, _find_enzyme_collection, _find_library_entry_by_name, _find_parts_bin, _find_project, _get_active_enzyme_collection_name, _get_active_parts_bin_name, _get_active_project_name, _load_parts_bin_collections, _set_active_enzyme_collection_name, _set_active_parts_bin_name, _set_active_project_name)
@@ -14018,8 +14018,17 @@ def _restore_backup_locked(path, src, msg):
             prepare(path, src)
         except (RuntimeError, OSError) as exc:
             return ({"error": f"restore refused: {_scrub_path(str(exc))}"}, 409)
+    kept_local: "list[str]" = []
     try:
-        n = _restore_from_backup(path, src, label=msg)
+        if msg == "settings":
+            # A whole settings generation carries the egress gates, the
+            # SearXNG URL and every API credential — all withheld from
+            # `_AGENT_SETTINGS_ALLOWLIST` on purpose. Keep this machine's
+            # values for those; restore the rest (audit 2026-12-17).
+            n, kept_local = _restore_settings_preserving_trust(
+                path, src, label=msg)
+        else:
+            n = _restore_from_backup(path, src, label=msg)
     except ValueError as exc:
         return ({"error": f"unreadable backup: {exc}"}, 422)
     except OSError as exc:
@@ -14060,8 +14069,16 @@ def _restore_backup_locked(path, src, msg):
     reconcile = getattr(_state, "_reconcile_mirror_after_restore_hook", None)
     if reconcile is not None:
         reconcile(path)
-    return {"ok": True, "label": msg, "entries_restored": n,
-            "source_path": str(src)}
+    out = {"ok": True, "label": msg, "entries_restored": n,
+           "source_path": str(src)}
+    if kept_local:
+        # Name what the restore did NOT change, so a caller cannot read a
+        # partial restore as a total one.
+        out["kept_local_settings"] = kept_local
+        out["note"] = ("these settings decide egress, credentials or where "
+                       "code runs, so this machine's values were kept; only "
+                       "the human can change them")
+    return out
 
 
 @_agent_endpoint("restore-pre-update-snapshot", write=True)
@@ -16080,20 +16097,42 @@ def _h_auto_detect_entry_vectors(app, payload):
     roles. Body: ``{grammar_ids?: list[str] = <all>}``.
 
     Sacred — existing user bindings are NEVER clobbered (invariant
-    #47). Returns the consolidated summary string + per-grammar
-    bound-role count. Use ``list-entry-vectors`` afterwards to see
-    the new bindings."""
+    #47). Returns the consolidated ``summary`` string, the
+    ``grammar_ids`` actually scanned and how many library entries were
+    examined, so an empty summary can be told apart from a scan that
+    never ran. Use ``list-entry-vectors`` afterwards to see the new
+    bindings."""
     grammar_ids = payload.get("grammar_ids")
     if grammar_ids is not None and not isinstance(grammar_ids, list):
         return ({"error":
                   "'grammar_ids' must be a list of grammar id strings"
                 }, 400)
+    if grammar_ids is not None:
+        # Each id reaches `_all_grammars().get(gid)`, so a dict or a list in
+        # here raised `TypeError: unhashable type` out of the handler as a
+        # 500 — the only 5xx in ~7,700 hostile-payload calls. And an UNKNOWN
+        # id was worse than a crash: it answered `{"ok": true, "summary": ""}`,
+        # the same answer as "nothing to detect", so a typo read as a clean
+        # scan. `check-acceptor-vector` 404s the same bad id; match it
+        # (audit 2026-12-17).
+        bad_type = [g for g in grammar_ids if not isinstance(g, str)]
+        if bad_type:
+            return ({"error": "'grammar_ids' must be a list of grammar id "
+                              "strings", "offending": bad_type[:5]}, 400)
+        known = set(_all_grammars())
+        unknown = [g for g in grammar_ids if g not in known]
+        if unknown:
+            return ({"error": f"unknown grammar id(s): {unknown}",
+                     "available": sorted(known)}, 404)
     entries = _load_library()
     summary = _state._auto_bind_entry_vectors_from_entries_hook(
         entries,
         grammar_ids=grammar_ids,
     )
-    return {"ok": True, "summary": summary}
+    return {"ok": True, "summary": summary,
+            "grammar_ids": (list(grammar_ids) if grammar_ids is not None
+                            else sorted(_all_grammars())),
+            "entries_scanned": len(entries)}
 
 
 # ── OT-2 (Opentrons) liquid-handler endpoints ───────────────────────────────────

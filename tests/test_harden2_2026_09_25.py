@@ -875,24 +875,44 @@ class TestSettingsRestoreNeverLandsOnTheWrongContainer:
         sc._activate_collection("B")
         sc._activate_collection("A")
         src = _settings_backup(lambda kv: kv.get("active_collection") == "B")
-        got = {}
-        real = agent_mod._restore_from_backup
+        got: "list[bool | None]" = []
 
-        def restore_and_probe(*a, **k):
-            n = real(*a, **k)
-            box = {}
-            t = threading.Thread(target=lambda: box.update(
-                free=sc._state._cache_lock.acquire(timeout=0.2)))
-            t.start()
-            t.join(5)
-            if box.get("free"):
-                sc._state._cache_lock.release()
-            got["another_thread_could_save"] = box.get("free")
-            return n
-        monkeypatch.setattr(agent_mod, "_restore_from_backup", restore_and_probe)
+        def probing(real):
+            def restore_and_probe(*a, **k):
+                n = real(*a, **k)
+                box = {}
+
+                def _try_to_take_the_lock():
+                    lock = sc._state._cache_lock
+                    box["free"] = lock.acquire(timeout=0.2)
+                    if box["free"]:
+                        # Released by the thread that took it: `_cache_lock`
+                        # is an RLock, so releasing it from the test thread
+                        # raised and left it held for every later test.
+                        lock.release()
+                t = threading.Thread(target=_try_to_take_the_lock)
+                t.start()
+                t.join(5)
+                # Every probe that fires is kept: if a refactor nests the
+                # two functions, a later False must not hide an earlier True.
+                got.append(box.get("free"))
+                return n
+            return restore_and_probe
+        # Since the 2026-12-17 audit a SETTINGS restore runs through
+        # `_restore_settings_preserving_trust` (it keeps this machine's trust
+        # settings) and every other label through `_restore_from_backup`.
+        # Probe both, so a re-route can't leave this guard checking nothing —
+        # which is what it did, failing on a KeyError rather than an assert.
+        for name in ("_restore_from_backup",
+                     "_restore_settings_preserving_trust"):
+            monkeypatch.setattr(agent_mod, name,
+                                probing(getattr(agent_mod, name)))
         assert _agent("restore-backup", {"label": "settings",
                                          "source_path": src}).get("ok")
-        assert got["another_thread_could_save"] is False
+        assert got, (
+            "the restore ran through neither probed function, so the lock "
+            "was never checked — point the probe at the new write path")
+        assert all(free is False for free in got), got
 
 
 class TestAnEditIsNotHeldByAnOlderCopy:

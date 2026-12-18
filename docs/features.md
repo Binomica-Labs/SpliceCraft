@@ -406,13 +406,19 @@ What you can do without leaving the terminal.
   `##FASTA` section — is loaded independently into a new collection;
   failures are isolated per file and surfaced in a notify summary.
   Designed for migrating a popular-commercial-plasmid-editor archive in
-  one shot. **The scan reads the top level of the folder only — it is
-  not recursive.** Pick each subfolder in turn to import a nested
-  archive; if a subfolder holds files the scan would have taken, the
-  summary names it and counts them rather than leaving you with an
-  apparently empty folder (issue #31). Symlinks are deliberately not
+  one shot. **The scan reads the top level of the folder only, unless
+  you tick *Include subfolders*** (issue #31), which also imports the
+  files in every folder inside it, recording each one's subfolder in its
+  source. Hidden folders (`.git`, `.venv`, …) and macOS `__MACOSX` folders
+  are skipped, and a symlinked folder is never followed but is named. It
+  says so if a subfolder could not be read or the walk stopped at its
+  500-folder budget. With the box unticked, a subfolder that holds files
+  the scan would have taken is named and counted in the summary rather
+  than leaving you with an apparently empty folder. If nothing imports,
+  **no collection is created**, so you can fix the folder (or tick the
+  box) and try again under the same name. Symlinks are deliberately not
   imported — a symlinked `.gb` could point anywhere, including at a
-  device file — and are now reported rather than silently dropped.
+  device file — and are reported rather than silently dropped.
 - **In-Fusion / homology-directed cloning** — design the insert primers for
   a Takara In-Fusion HD reaction (issue #18). Give it the **already
   linearized** vector and the insert template, and the primers come back
@@ -464,15 +470,18 @@ What you can do without leaving the terminal.
   att sites are read from **annotation**, never matched by sequence, so an
   unannotated vector is refused with instructions rather than reported as
   "no reaction". Agent: `plan-gateway` (read-only).
-- **Find an annotation** — `Ctrl+/` searches the loaded plasmid's
+- **Find an annotation** — `Ctrl+/` (or `Ctrl+_`, or File ▸ *Find feature
+  in this plasmid*) searches the loaded plasmid's
   features by name or type and jumps the sequence cursor to the hit,
   selecting it on the map and nudging the circular view's origin so an
   origin-spanning feature lands on screen. The Geneious / commercial-editor
   "find annotation" reflex, for when scrolling a bacterial genome to one
   gene is the bottleneck (issue #6). Distinct from `Ctrl+F`, which searches
   the **bases** (fuzzy, both strands, `n` / `N` to step through hits).
-  Agent: `find-feature`.
-- **Export a selected region** — `Ctrl+Shift+X`, or File ▸ *Export
+  Agent: `find-feature`. Most terminals send `Ctrl+/` as the same byte as
+  `Ctrl+_`, and both are bound; macOS Terminal.app is reported to send
+  nothing for `Ctrl+/`, so press `Ctrl+_` there or use the menu.
+- **Export a selected region** — `Alt+Shift+X`, or File ▸ *Export
   selection*. Click an ORF (or drag a selection) and write out just that
   piece in one of three shapes (issue #29):
   - **Nucleotide → FASTA** — the bases, wrap-aware across the origin.

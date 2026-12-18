@@ -693,3 +693,9 @@ four-layer safety net (`legacy_bak`, `rotating_bak`, `snapshot`,
 `lost_entries`). `restore-backup`'s `source_path` must come from a prior
 `list-backups` response, and takes a fresh backup of current state first so the
 pre-restore data isn't lost. Only ever on explicit user request.
+
+Restoring the `settings` label does **not** roll back the egress gates
+(`allow_online_*`), the SearXNG URL, the API credentials or the BABS/robot
+keys: this machine keeps its own values for those and the response lists them
+in `kept_local_settings`. They are human-only by design, and a whole-file
+restore would otherwise have been a way around that.

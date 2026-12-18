@@ -849,7 +849,7 @@ class TestStartupAgreesWithServeTime:
         app = _main_with(monkeypatch, ["splicecraft",
                                        "--workbench-dir", str(root)])
         assert app is not None
-        assert capsys.readouterr().err.strip() == ""
+        assert _bundle_notes(capsys.readouterr().err) == ""
         assert sc._workbench_resolve_asset(root.resolve(),
                                            "index.html") is not None
 
@@ -857,12 +857,24 @@ class TestStartupAgreesWithServeTime:
         app = _main_with(monkeypatch, ["splicecraft",
                                        "--workbench-dir", str(bundle)])
         assert app is not None
-        err = capsys.readouterr().err
+        err = _bundle_notes(capsys.readouterr().err)
         assert "index.html" not in err
         # The fixture plants a symlink OUT of the bundle on purpose, and that
         # one does draw its own note — see
         # `TestAnEscapingSymlinkIsCalledOutAtStartup`.
         assert "link.html" in err and "outside the bundle" in err
+
+
+def _bundle_notes(err: str) -> str:
+    """stderr with the standing token notice removed.
+
+    `--workbench-dir` always warns that the bundle is served with the bearer
+    token embedded in the page (audit 2026-12-17) — that is a property of the
+    MODE, not a complaint about this bundle's files. These tests are about the
+    per-bundle notes, so the standing line is filtered out rather than letting
+    it make every well-formed bundle look noisy."""
+    return "\n".join(ln for ln in err.splitlines()
+                      if "served with the bearer token" not in ln).strip()
 
 
 class TestTheBundleTypesABrowserActuallyAsksFor:
@@ -1156,7 +1168,7 @@ class TestAnEscapingSymlinkIsCalledOutAtStartup:
         app = _main_with(monkeypatch, ["splicecraft", "--workbench-dir",
                                        str(root)])
         assert app is not None
-        assert capsys.readouterr().err.strip() == ""
+        assert _bundle_notes(capsys.readouterr().err) == ""
         # And it is genuinely servable, which is why there is no note.
         assert sc._workbench_resolve_asset(root.resolve(),
                                            "assets/a.json") is not None

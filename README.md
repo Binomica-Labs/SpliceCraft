@@ -132,11 +132,13 @@ selected, **Delete** opens the base-edit dialog instead, so you can never
 delete DNA by accident while aiming at a label.) **Enter** on a Features row
 opens the editor if you'd rather change a feature than drop it.
 
-**Ctrl+F** finds a subsequence fuzzily on both strands; **Ctrl+C** on a CDS
-copies the protein rather than the DNA. **Alt+Shift+R** flips the whole record
-end-for-end with every feature re-framed; **Alt+Shift+O** re-cuts a circular
-plasmid so the cursor becomes base 1 — a real, undoable edit, refused on a
-linear record. **File ▸ Find ORFs** runs a wrap-aware six-frame scan.
+**Ctrl+F** finds a subsequence fuzzily on both strands; **Ctrl+/** (or
+**Ctrl+_**, the key to use where Ctrl+/ doesn't arrive, as macOS Terminal.app
+is reported not to send it) jumps to a feature by name or type; **Ctrl+C** on
+a CDS copies the protein rather than the DNA. **Alt+Shift+R** flips the whole
+record end-for-end with every feature re-framed; **Alt+Shift+O** re-cuts a
+circular plasmid so the cursor becomes base 1 — a real, undoable edit, refused
+on a linear record. **File ▸ Find ORFs** runs a wrap-aware six-frame scan.
 
 ### Primers
 
@@ -484,19 +486,20 @@ fault banner). Every bit of it is scriptable.
 
 **File** opens / fetches (NCBI) / saves / exports (GenBank · FASTA · GFF3 ·
 map image as PNG/SVG, one plasmid or a whole collection), bulk-imports a
-folder, and restores from backup; every GenBank it writes stamps a traceable
-`Created by SpliceCraft v…` COMMENT. Exports are checked against the published
-format specs — the NCBI/INSDC GenBank layout, the ENA EMBL flat file, GFF3 1.26
-— by validators written from those documents, and then re-read with parsers
-that did not come from this project, so what leaves SpliceCraft opens anywhere;
-and files arrive tolerantly, byte-order marks, Windows encodings and odd line
-endings included. It also hosts the **selection → cloning
-hub** (**Alt+Shift+P**): highlight any DNA and pick Traditional, Golden Braid /
-MoClo, or Gibson — each opens pre-loaded with the selection *and its features*.
-**Migrate Data** packages your entire setup into one checksum-verified `.zip`
-to move between machines; **Master Delete** is a triple-gated full wipe.
-**Settings** collects every toggle plus the grammar, entry-vector,
-enzyme-collection, and codon-table editors.
+folder (and, if you tick *Include subfolders*, every folder inside it), and
+restores from backup; every GenBank it writes stamps a traceable `Created by
+SpliceCraft v…` COMMENT. Exports are checked against the published format
+specs — the NCBI/INSDC GenBank layout, the ENA EMBL flat file, GFF3 1.26 — by
+validators written from those documents, and then re-read with parsers that
+did not come from this project, so what leaves SpliceCraft opens anywhere; and
+files arrive tolerantly, byte-order marks, Windows encodings and odd line
+endings included. It also hosts the **selection → cloning hub**
+(**Alt+Shift+P**): highlight any DNA and pick Traditional, Golden Braid /
+MoClo, or Gibson — each opens pre-loaded with the selection *and its
+features*. **Migrate Data** packages your entire setup into one
+checksum-verified `.zip` to move between machines; **Master Delete** is a
+triple-gated full wipe. **Settings** collects every toggle plus the grammar,
+entry-vector, enzyme-collection, and codon-table editors.
 
 ### Scripting
 

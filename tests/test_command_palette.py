@@ -19,7 +19,12 @@ class TestCommandPalette:
             for t in ("Open file", "Fetch from NCBI", "Mutato — mutagenesis + Scrub",
                       "Synthesis + operon", "Constructor", "Primer design",
                       "BLAST", "Simulator", "Parts bin", "Sequencing",
-                      "Experiments", "Settings"):
+                      "Experiments", "Settings",
+                      # Ctrl+K reaches the app on every terminal, so these are
+                      # the keyboard route where Ctrl+/ never arrives (macOS
+                      # Terminal.app, issue #6); the `?` help also promises
+                      # "Ctrl+K and type ORF".
+                      "Find feature", "Find ORFs"):
                 assert t in titles, (t, sorted(titles))
             # ...alongside Textual's built-ins (super() preserved).
             assert len(titles) > 12

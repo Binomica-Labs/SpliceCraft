@@ -280,7 +280,7 @@ field that says what it really means:
 | `plan-gateway` | `ok: true` | `sequence_simulation.available` — it is **always `false`**. The planner reports the reaction's STRUCTURE and emits no product DNA, because the product att sites are hybrids this build cannot size. `product.bp` is **absent** (you get the exact `bp_excluding_junctions`) and `frame.certified` is always `false`. An `ok: true` here means "this reaction is well formed", not "here is your plasmid". |
 | `export-region` | `protein` | `basis` — `cds_annotation` took strand / `codon_start` / exons / `transl_table` from a matching feature; `frame_1_forward` means **nothing matched the span and frame 1 was assumed**. `basis.trailing_partial_codon` counts bases dropped at the 3' end. Never infer the frame from the string. |
 | `design-infusion-primers` | primer pair | `vector_arm_5` / `vector_arm_3` — swapping the arms still assembles, with the insert **backwards**. Check the arms against your vector's ends, and run the returned `amplicon` through `simulate-infusion`. |
-| `bulk-import-folder`, `create-collection` | `n_imported` / `n_failed` | `notices` — the scan is the folder's TOP LEVEL only, never recursive, and `n_failed` counts FILES. `n_imported: 0, n_failed: 0` therefore does NOT mean the folder is empty; it can mean every record sits one level down. A `notices` entry names the subfolders and counts the files it would have taken (and `422` says so when nothing imported) — so read it before concluding a folder held nothing, and import each subfolder in turn. |
+| `bulk-import-folder`, `create-collection` | `n_imported` / `n_failed` | `notices` — the scan is the folder's TOP LEVEL only unless you pass `recursive: true`, and `n_failed` counts FILES. `n_imported: 0, n_failed: 0` therefore does NOT mean the folder is empty; it can mean every record sits one level down. A `notices` entry names the subfolders and counts the files it would have taken — read it before concluding a folder held nothing, then retry with `recursive: true`. When nothing imports, BOTH endpoints answer `422` and create no collection, so the retry is not a 409. A recursive walk skips hidden and `__MACOSX` folders, never enters a symlinked folder (it names it in `notices`), and says when a subfolder could not be read or the 500-folder budget ran out; `failures[].path` is relative to the folder. |
 | `read-consensus` vs `analyse-read-heterogeneity` | verdict | A Plasmidsaurus consensus is depth 1, so a heterogeneous population consenses to wild type and reads as a clean clonal culture. |
 
 ### (c) An empty read that means "nothing is loaded", not "nothing is there"
@@ -410,17 +410,19 @@ starts changes nothing — export it before you launch.
   Both need `{"confirm": true}` *and* a passing analysis. Never pass `confirm`
   unless the user asked for the run; walk the chain first (`ot2-compile` →
   `ot2-analyze` → `ot2-position-check` → `ot2-run`).
-- **Egress.** Thirteen endpoints ship data off the machine and return `403`
+- **Egress.** Fourteen endpoints ship data off the machine and return `403`
   unless armed. **There are TWO independent settings — name the right one in
   the refusal you relay, or the user will toggle the wrong switch:**
 
   | Setting | Settings label | Endpoints |
   |---|---|---|
   | `allow_online_search` | "Allow agent online BLAST/HMMER" | `blast-online`, `hmmer-web` |
-  | `allow_online_lookups` | "Allow Babs online database lookups" | `fpbase-search`, `uniprot-search`, `literature-search`, `genbank-search`, `wikipedia-search`, `web-search`, `patent-search`, `read-url`, plus `learn-start`, `ingest-url`, `recall-knowledge {web:true}` |
+  | `allow_online_lookups` | "Allow Babs online database lookups" | `fpbase-search`, `uniprot-search`, `literature-search`, `genbank-search`, `wikipedia-search`, `web-search`, `patent-search`, `taxon-search`, `read-url`, plus `learn-start`, `ingest-url`, `recall-knowledge {web:true}` |
 
   **You cannot enable either yourself** — both are deliberately outside the
-  agent settings allowlist, so an autonomous agent can't self-arm. Report the
+  agent settings allowlist, so an autonomous agent can't self-arm, and
+  `restore-backup` on the `settings` label will not roll them back either (it
+  keeps this machine's values and lists them in `kept_local_settings`). Report the
   refusal verbatim and name the toggle. Prefer in-process `blast`, which never
   leaves the box. `fetch` (NCBI by accession) is **not** gated.
 

@@ -29,7 +29,7 @@ Regenerate with `python3 scripts/gen_agent_endpoint_index.py`.
 | `blast` | R | In-process BLASTN / BLASTP against the user's plasmid collections. Body: `{query, program?, collections?, max_hits?, six_frame?, backend?}`.… |
 | `blast-online` | R | Remote NCBI BLAST via the public URL API. Body: `{query, program?, database?, max_hits?}`. |
 | `bulk-export-collection` | W | Write every plasmid in `collection` to `dir` as files of `format`. Body: `{collection, format, dir}`. `format` ∈ {"genbank", "embl", "fasta",… |
-| `bulk-import-folder` | W | Import every `.dna` / `.gb` / `.gbk` / `.genbank` file in a folder into a target collection. Body: `{folder, collection}`. The collection is… |
+| `bulk-import-folder` | W | Import every `.dna` / `.gb` / `.gbk` / `.genbank` file in a folder into a target collection. Body: `{folder, collection, recursive?}`. Only the… |
 | `capture-snapshot` | W | Write a Markdown UI snapshot (same content as Alt+D) and return the file path. Useful for an agent assembling a bug report: snapshot first, then… |
 | `check-acceptor-vector` | R | Is this plasmid a well-formed ACCEPTOR vector for a cloning grammar? Body: `{grammar?="gb_l0", enzymes?: [str], entry?, collection?}`. |
 | `check-primer` | R | Check ONE primer against a template: melting temp, GC%, and every 3'-anchored binding site (both strands, wrap-aware on a circular template).… |
@@ -40,7 +40,7 @@ Regenerate with `python3 scripts/gen_agent_endpoint_index.py`.
 | `cofold-rna` | R | Bound-state heterodimer ΔG of two strands. Body: `{seq_a, seq_b}`. Returns `{ok, dg}` — the free energy (kcal/mol) of strand B bound to strand A… |
 | `copy-plasmid` | W | Copy a library plasmid into a collection, name + features intact. Body: `{name\|id, to, from?}`. |
 | `copy-plasmids` | W | Batch-copy library plasmids into a collection in ONE locked save — the machine-friendly bulk path (agent-API feedback P1-6), so a large… |
-| `create-collection` | W | Create a new (empty) collection. Body: `{name, folder?}`. If `folder` is supplied, every importable file in that directory is bulk-imported into… |
+| `create-collection` | W | Create a new collection. Body: `{name, folder?, recursive?}`. Without `folder` the collection is created empty. With one, every importable file at… |
 | `create-custom-enzyme` | W | Add a new custom enzyme. Body: `{name, site, fwd_cut, rev_cut, type?, supplier?}`. Returns 409 if `name` collides with an existing built-in OR… |
 | `create-enzyme-collection` | W | Create a new enzyme collection. Body: `{name, enzymes?: [str, ...] = []}`. Returns 409 if a collection with the same name already exists. Unknown… |
 | `create-experiment` | W | Create a new notebook entry. Body: `{title?: str = "Untitled entry", body_md?: str = "", tags?: list[str] = [], project?: str}`. |

@@ -1964,8 +1964,20 @@ def _export_migrate_archive(dest_path: "str | Path", *,
             "n_dirs": n_dirs, "included_hmm": bool(include_hmm)}
 
 
-# Settings an imported archive must not decide for this machine — see
-# `_import_migrate_archive`.
+# Settings that a BULK settings write from a source which is not this human
+# must not decide for this machine. Two callers, same question:
+#   * `_import_migrate_archive` — an archive someone can SEND you.
+#   * `_restore_backup_settings_guarded` — a whole generation of settings.json
+#     rolled back by an AGENT, which is how these keys were reachable despite
+#     being withheld from `_AGENT_SETTINGS_ALLOWLIST` (audit 2026-12-17).
+# The name is historical; it is the trust question, not the migrate path.
+#
+# The set is kept in step with the two registries it must cover by
+# `tests/test_audit_2026_12_17.py::TestTrustKeySetDoesNotDrift`: every
+# `_SENSITIVE_SETTING_KEYS` secret, and every key whose schema comment says it
+# stays out of the agent allowlist for a security reason. It had already
+# drifted once — `searxng_base_url` landed in v1.3.22 as a documented SSRF
+# vector and was never added here, so a sent archive decided it.
 _MIGRATE_TRUST_SETTING_KEYS: "frozenset[str]" = frozenset({
     "babs_home",              # a directory whose Python scripts BABS runs
     "hmm_db_path",            # a file path the HMM scanner opens
@@ -1976,6 +1988,16 @@ _MIGRATE_TRUST_SETTING_KEYS: "frozenset[str]" = frozenset({
     "babs_system",            # the local model's system prompt
     "ot2_host",               # which robot the OT-2 client drives
     "ot2_autoconnect",
+    # Egress configuration added after the set was first written.
+    "searxng_base_url",       # which host every web search is sent to (SSRF)
+    "hmm_db_allow_http",      # opt-in to plaintext HTTP for DB downloads
+    # Credentials. Adopting these makes this machine spend — or authenticate
+    # as — an account its owner never configured; `_SENSITIVE_SETTING_KEYS`
+    # already redacts them from logs for the same reason.
+    "brave_search_api_key",
+    "patentsview_api_key",
+    "plasmidsaurus_client_id",
+    "plasmidsaurus_client_secret",
 })
 
 
@@ -2065,6 +2087,45 @@ def _reapply_trust_settings(prior: "dict[str, dict]") -> "list[str]":
         _log.warning("migrate import: kept this machine's settings for %s",
                      ", ".join(sorted(changed)))
     return sorted(changed)
+
+
+def _restore_settings_preserving_trust(target_path: Path, source_path: Path,
+                                        label: str) -> "tuple[int, list[str]]":
+    """Restore settings.json from a backup, keeping THIS machine's trust keys.
+
+    `restore-backup` is an agent-reachable write, and settings.json is stored in
+    the same `{"key","value"}` entries envelope as every other data file — so
+    rolling a generation back re-armed `allow_online_search`, repointed
+    `searxng_base_url` and reinstated API credentials, every one of which is
+    withheld from `_AGENT_SETTINGS_ALLOWLIST` precisely so an agent cannot set
+    it. The restore was a side door around that gate (audit 2026-12-17).
+
+    Refusing the label outright was the other option. It is rejected because the
+    GUI's reason for not offering settings restore is that it clobbers LIVE
+    in-session toggles, which is not the agent's situation, and because losing
+    the ability to roll back a bad settings edit is a real cost. Withholding the
+    handful of keys that decide egress, credentials and where code runs keeps
+    the capability and closes the door.
+
+    Returns `(entries_restored, kept_keys)`. `kept_keys` names what the backup
+    tried to change and this machine kept — the caller reports it, because a
+    partial restore that looks total is the failure mode this project calls
+    "silence where a disclosure belongs".
+    """
+    prior = _read_trust_settings()
+    n = _restore_from_backup(target_path, source_path, label=label)
+    try:
+        kept = _reapply_trust_settings(prior)
+    except BaseException:
+        # Fail CLOSED, exactly as the migrate path does: this runs AFTER the
+        # restore has already landed the backup's values, so "it raised" must
+        # not mean "the backup's egress gates stand". Deleting the trust keys
+        # falls each back to its schema default — off. [INV-237]
+        _log.exception("restore-backup: settings trust-strip failed — "
+                       "deleting the trust keys rather than keeping the "
+                       "backup's")
+        return n, _purge_trust_settings()
+    return n, kept
 
 
 def _import_migrate_archive(zip_path: "str | Path") -> dict:

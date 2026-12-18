@@ -14,6 +14,137 @@
 
 ---
 
+## [Unreleased]
+
+A cosmetic and agent-side-door audit: what the app *shows* you, and what an
+assistant driving it is allowed to do on its own.
+
+### Bug fixes
+
+- **Find feature (`Ctrl+/`) did nothing in most terminals, and on a Mac there
+  was no other way to open it** (issue #6). Most terminals send `Ctrl+/` as the
+  same signal as `Ctrl+_`, which the app wasn't listening for, so the shortcut
+  only worked in terminals that support the Kitty keyboard protocol. Both keys
+  now work. If `Ctrl+/` still does nothing in yours (macOS Terminal.app is
+  reported not to send it at all), press **`Ctrl+_`** (Ctrl, Shift and the
+  minus key on a US layout), use the new **File ▸ Find feature in this
+  plasmid**, or press **`Ctrl+K`** and type "feature". The `?` help says so
+  when you're on macOS.
+- **`Ctrl+K` and typing "ORF" opened the wrong tool** (the plasmid comparison),
+  although the `?` help said that was how to reach Find ORFs. The command
+  palette now lists **Find ORFs** and **Find feature**.
+- **Importing a folder could overwrite the saved original of a `.dna` plasmid
+  already in your library** when a file in the folder had the same name, even
+  if that import was then cancelled or refused because the name was taken.
+  Exporting the existing plasmid back to `.dna` then had to rebuild the file
+  from scratch. Each import now keeps its own copy.
+- **Creating a collection from a folder that imported nothing left an empty
+  collection behind** (issue #31). Trying again under the same name was then
+  refused because the name was taken. Now nothing is created, the message says
+  so, and you can fix the folder and try again. An assistant creating a
+  collection from such a folder gets the same answer instead of an empty
+  collection.
+- **The `?` help showed a key for exporting a selection that most terminals
+  never deliver.** It listed `Ctrl+Shift+X`, which most terminals send as plain
+  `Ctrl+X`: nothing happens, or, if a text box has focus, its text is cut. It
+  now shows **`Alt+Shift+X`**, the key that works (or File ▸ Export
+  selection).
+- **An assistant could switch your online-search settings back on by restoring
+  a backup.** The settings that decide whether anything leaves your machine —
+  "Allow agent online BLAST/HMMER", "Allow Babs online database lookups", the
+  SearXNG address and your saved API keys — are deliberately yours alone to
+  change. But restoring the settings file from a backup rolled *all* of them
+  back to whatever they were in that backup, which let an assistant re-arm a
+  switch you had turned off. Restoring settings now keeps your current values
+  for those and tells you which ones it kept; everything else restores as
+  before. The same keys are also kept when you import a data archive someone
+  sent you, which was missing the SearXNG address and your API keys.
+
+- **"please don't save them" was read as "yes, save them".** After Babs offered
+  to save something, any reply beginning with a polite word — including an
+  outright refusal — was treated as agreeing to her offer. Fixed: "please" on
+  its own is no longer agreement, and a reply that says no is read as no.
+
+- **Searches and online BLAST ran without asking, even in hands-off mode.**
+  Babs already asks before opening a web address she made up herself. The same
+  reasoning never reached the lookups that actually send data out — including
+  online BLAST, which ships your sequence. She now asks before any of them once
+  the turn has read something from outside (a fetched page, a search result, a
+  recalled paper), and stays quiet when it hasn't.
+
+- **The approval dialog cut off long requests without saying so.** Anything past
+  1,500 characters simply wasn't shown, so a long "remember this" note was
+  approved on its first third. It now says how much more there is.
+
+- **Export selection opened as an unframed wall of text** instead of a dialog.
+
+- **Two Sequencing buttons had no visible label** on terminals around 36 rows
+  tall — "Fetch by item code" and "View verification report" rendered as a bare
+  line.
+
+- **Plasmid names with a colour word in brackets could vanish.** A collection
+  called `Lab stock [green]` displayed as `Lab stock `, so two different
+  collections looked identical in the "move to" picker. Fixed there and in the
+  backup list; other tables still do this and are being worked through.
+
+- **The underscored GenBank name was showing instead of your own.** Every "Loaded
+  …" and "Saved …" message, and the alignment messages, used the file's internal
+  name rather than what you called the plasmid.
+
+- **Hints that didn't fit their box were cut mid-word.** "from bp" showed as
+  "from b", the feature-library filter never mentioned that it searches aliases,
+  and the robot address example cut to `opentrons.l` — which looks like a real
+  address and isn't.
+
+- **"1 features"**, and an ISO date in the restore-from-backup list.
+
+- **`SPLICECRAFT_AGENT_API=off` switched the agent API on**, and
+  `SPLICECRAFT_READ_ONLY=on` left writes enabled. Both now understand the usual
+  yes/no spellings and say so when a value isn't one.
+
+- **`POST /tools` ignored its own filter** and returned the whole catalogue —
+  the form the command-line client uses.
+
+- **Exporting a region could report a base the plasmid doesn't have.** Asking
+  for a region starting at the very end of a circular plasmid labelled it
+  "301..5" on a 300-base plasmid and claimed it crossed the origin when it
+  didn't.
+
+- **Auto-detecting entry vectors crashed on a malformed grammar list**, and
+  answered "done, nothing found" for a grammar id that doesn't exist.
+
+### New features
+
+- **Import a folder and everything inside it** (issue #31). The New Collection
+  dialog has an **Include subfolders** box, off by default. Tick it and the
+  import also takes the plasmid files in every folder inside the one you
+  picked, recording which subfolder each came from. Hidden folders (like
+  `.git`) and macOS `__MACOSX` folders are skipped. A symlinked folder is
+  never followed but is named, so a linked folder of plasmids doesn't look
+  empty. It also tells you if a subfolder couldn't be read or the scan stopped
+  at its 500-folder limit. Assistants can ask for the same thing
+  (`recursive: true`).
+
+### Hardening
+
+- Checking a folder's subfolders for plasmids now stops where it says it
+  stops. A folder holding thousands of small subfolders used to be listed in
+  full, and the summary could count files the import would never reach.
+- File and folder names from an imported folder are cleaned before they
+  appear in a message, so a hostile name can no longer send terminal escape
+  codes or reverse the text. Long reasons are shortened.
+- An assistant whose folder import brought in nothing was told the folder's
+  own name was a file that had failed. It now gets the folder-level
+  explanation as a notice, and only real files count as failed.
+- Twenty-one buttons in the dialogs had no hover tooltip, and the check that is
+  supposed to catch that had stopped looking at the file they live in. It now
+  reads every module and fails if it stops finding buttons at all.
+
+- When serving the browser UI, the warning that the page carries your access
+  token now appears in the terminal, not only in the log file.
+
+---
+
 ## [1.3.23] — 2026-12-07
 
 A fix to the web demo's auto-updater, caught by watching the previous fix run.

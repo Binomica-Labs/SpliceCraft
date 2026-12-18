@@ -2874,7 +2874,16 @@ class _PrimerMoveCopyModal(_OneShotDismissScreen, ModalScreen):
             return
         t.add_column(f"Destination {self._dest_label}")
         for name in self._collections:
-            t.add_row(name, key=name)
+            # `Text(...)`, not a bare str: a DataTable cell given a plain
+            # string is parsed as Rich markup, and a bracket run that happens
+            # to name a STYLE is swallowed — so `Lab stock [red]` and
+            # `Lab stock [green]` both painted as `Lab stock ` and the user
+            # picked a move destination between two identical rows
+            # (audit 2026-12-17). `Archive [2026]` survived, which is why this
+            # hid: it only bites on style-named runs. The row KEY was always
+            # right, so the move landed where the row said — the defect is
+            # that the row could not be told apart.
+            t.add_row(Text(name), key=name)
         t.focus()
 
     @on(DataTable.RowSelected, "#pmove-table")
@@ -9202,7 +9211,10 @@ class CrisprGuideModal(_OneShotDismissScreen, ModalScreen):
     #crispr-note { height: 2; color: $text-muted; margin-bottom: 1; }
     #crispr-controls { height: 3; margin-bottom: 1; }
     #crispr-variant { width: 26; margin-right: 1; }
-    #crispr-from, #crispr-to { width: 12; margin-right: 1; }
+    /* 14, not 12: at 12 the Input's own chrome leaves 6 cells of content and
+       the "from bp" placeholder is 7, so it rendered as "from b" — a hint the
+       user cannot tell is incomplete (audit 2026-12-17). */
+    #crispr-from, #crispr-to { width: 14; margin-right: 1; }
     #crispr-btn-design { margin-right: 1; }
     #crispr-table { height: 1fr; }
     #crispr-status { height: 2; color: $text-muted; }

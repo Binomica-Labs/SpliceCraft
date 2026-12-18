@@ -25,6 +25,7 @@ can drag-select a combo to copy).
 | `Ctrl+E`       | Enter sequence editor mode                   |
 | `Ctrl+S`       | Save edits to file                           |
 | `Ctrl+F`       | Find a DNA subsequence (fuzzy, both strands) |
+| `Ctrl+/` · `Ctrl+_` | Find a feature by name or type and jump to it (also File ▸ *Find feature in this plasmid*) |
 | `Alt+A`        | **Align / compare** — pick library plasmids to align against the open record; mismatches show **red** on the linear map |
 | `Alt+L`        | Alignment manager — `Enter` on a row opens the **base-by-base** view (mismatches red, deletions as `─`) |
 | `Alt+Shift+A`  | Clear all alignment overlays from the map    |
@@ -82,8 +83,16 @@ binding doesn't reach the app:
   `Ctrl`+letter, and `Ctrl+I` / `Ctrl+H` arrive as Tab / Backspace. So
   every action uses a terminal-safe primary — `Alt+K` add-to-library,
   plain `c` clear-marks, `Alt+I` attach-image (Experiments), `Ctrl+Y`
-  redo, `F6` history, `Alt+C` bottom-strand copy — with the old combos
-  kept as aliases where the terminal reports them.
+  redo, `F6` history, `Alt+C` bottom-strand copy, `Alt+Shift+X` export
+  selection — with the old combos kept as aliases where the terminal
+  reports them.
+- **`Ctrl+/` reaches the app as `Ctrl+_`** on terminals without the Kitty
+  keyboard protocol: both are sent as the same byte, so Find feature is
+  bound to both (and to `Ctrl+Shift+-`, which is how a Kitty-protocol
+  terminal reports `Ctrl+_`). macOS Terminal.app is reported to send nothing
+  at all for `Ctrl+/`; there, press `Ctrl+_` (Ctrl, Shift and the minus key
+  on a US layout), use File ▸ *Find feature in this plasmid*, or `Ctrl+K`
+  and type "feature".
 - `Alt+M` toggles **click-debug mode**: every keystroke + click is
   reported as a toast with the modifier set that actually arrived at
   the app. Use this to identify what the terminal swallowed — it
@@ -120,7 +129,7 @@ every one by name. Most menus also have an `Alt`+letter (shown in `?` Help).
 
 | Menu        | Opens                                                                            |
 |-------------|----------------------------------------------------------------------------------|
-| File        | Open · Fetch from NCBI · New Plasmid · Add to Library (`Alt+K`) · Find plasmid · Diff · Find ORFs · Transfer annotations · Send selection to cloning · Save · Export (GenBank / FASTA / GFF3 / `.dna` / map image PNG · SVG) · Export collection · Collections · Migrate Data · What's New · Master Delete · Quit |
+| File        | Open · Fetch from NCBI · New Plasmid · Add to Library (`Alt+K`) · Find plasmid · Diff · Find ORFs · Find feature (`Ctrl+/`) · Transfer annotations · Send selection to cloning · Save · Export (GenBank / FASTA / GFF3 / `.dna` / map image PNG · SVG) · Export collection · Collections · Migrate Data · What's New · Master Delete · Quit |
 | Settings    | Persisted toggles (RE overlay, primer binding length, online lookups, ASCII map, …) |
 | BLAST       | BLAST / HMMscan modal (`Ctrl+B`)                                                 |
 | Enzymes     | Enzyme collections + settings (catalog, custom enzymes, unique / 6+ / 4+ cutters) |

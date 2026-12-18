@@ -5,6 +5,7 @@ collection.
 Usage:
     python3 scripts/bulk_import.py --dir /path/to/folder
     python3 scripts/bulk_import.py --dir tests --collection "FFE Trial"
+    python3 scripts/bulk_import.py --dir ~/plasmids --recursive
     SPLICECRAFT_DATA_DIR=/tmp/sc-trial python3 scripts/bulk_import.py --dir tests
 
 Each file is imported independently — a single corrupt file doesn't abort the
@@ -36,6 +37,9 @@ def main() -> int:
                    help="Folder to scan for .dna / .gb / .gbk files")
     p.add_argument("--collection", "-c", default=None,
                    help="Target collection name (default: folder basename)")
+    p.add_argument("--recursive", "-r", action="store_true",
+                   help="Also import files in subfolders (symlinked folders "
+                        "are never followed)")
     args = p.parse_args()
 
     folder: Path = args.dir.expanduser().resolve()
@@ -54,18 +58,23 @@ def main() -> int:
     print(f"Target data dir: {sc._state._DATA_DIR}")
     print(f"Target collection: '{coll_name}'\n")
 
-    entries, failures = sc._bulk_import_folder(folder)
+    entries, failures = sc._bulk_import_folder(
+        folder, recursive=args.recursive)
 
     # Folder-level notices (a skipped subfolder, the entry cap) are not
     # failed files: they must not print as FAIL, inflate the file total,
     # or flip the exit code. See issue #31.
     bad_files, folder_notes = sc._bulk_import_split_failures(folder, failures)
 
+    # Names come off the filesystem, so they are scrubbed before they reach
+    # this terminal, the same as the app's toasts and the agent's JSON.
+    clean = sc._bulk_import_clean_text
     for entry in entries:
-        print(f"  ok   {entry['source'][5:]}  "
+        print(f"  ok   {clean(entry['source'][5:])}  "
               f"({entry['size']:,} bp, {entry['n_feats']} feats)")
     for path, reason in bad_files:
-        print(f"  FAIL {path.name}: {reason}")
+        print(f"  FAIL {clean(sc._bulk_import_rel(path, folder))}: "
+              f"{clean(reason)}")
     for _, reason in folder_notes:
         print(f"  NOTE {reason}")
 
@@ -76,7 +85,8 @@ def main() -> int:
     colls = sc._load_collections()
     colls.append({
         "name":        coll_name,
-        "description": f"Bulk imported from {folder}",
+        "description": (f"Bulk imported from {folder}"
+                        + (" and its subfolders" if args.recursive else "")),
         "plasmids":    entries,
         "saved":       sc._date.today().isoformat(),
     })

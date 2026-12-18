@@ -17,33 +17,56 @@ import pytest
 import splicecraft as sc
 
 _SRC = pathlib.Path(sc.__file__).read_text()
+_TREE_DIR = pathlib.Path(sc.__file__).resolve().parent
+
+# Every module that can yield a `Button`, not just the hub. Phase D moved 68
+# dialogs into `splicecraft_modals.py` and this scanner kept reading only
+# `splicecraft.py`, so 21 buttons left its sight and it reported 0 uncovered
+# while they shipped tooltip-less (audit 2026-12-17). Globbing the siblings is
+# what keeps the next extraction from doing the same thing silently.
+_SCANNED = sorted(p for p in _TREE_DIR.glob("splicecraft*.py")
+                  if not p.name.endswith(("_model.py", "_cli.py")))
+
+# A scanner that silently stops matching is indistinguishable from a clean
+# tree, so the guard asserts it still FINDS buttons as well as that none lack
+# a tooltip. Floor, not an exact count: adding buttons must not fail the suite.
+_MIN_BUTTONS_FOUND = 550
+
+
+def _scan_buttons() -> "tuple[list[str], int]":
+    """AST-scan every SpliceCraft module for ``Button(...)`` calls.
+
+    Returns `(uncovered, total_found)`. Uncovered = no inline ``tooltip=`` AND
+    ``id`` not in ``_BUTTON_TOOLTIPS``. A button with neither an id nor an
+    inline tooltip is reported by file and source line. Both the staleguard
+    and the worklist."""
+    registry = set(sc._BUTTON_TOOLTIPS)
+    missing: "list[str]" = []
+    total = 0
+    for path in _SCANNED:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            f = node.func
+            name = getattr(f, "id", None) or getattr(f, "attr", None)
+            if name != "Button":
+                continue
+            total += 1
+            kw = {k.arg: k.value for k in node.keywords if k.arg}
+            if "tooltip" in kw:
+                continue                   # inline tooltip → covered
+            idv = kw.get("id")
+            if isinstance(idv, ast.Constant) and isinstance(idv.value, str):
+                if idv.value not in registry:
+                    missing.append(idv.value)
+            else:
+                missing.append(f"<no-id @{path.name}:{node.lineno}>")
+    return missing, total
 
 
 def _buttons_without_tooltips() -> "list[str]":
-    """AST-scan splicecraft.py for ``Button(...)`` calls; return descriptors for
-    those WITHOUT coverage — no inline ``tooltip=`` AND ``id`` not in
-    ``_BUTTON_TOOLTIPS``. A button with neither an id nor an inline tooltip is
-    reported by source line. This is both the staleguard and the worklist."""
-    tree = ast.parse(_SRC)
-    registry = set(sc._BUTTON_TOOLTIPS)
-    missing: "list[str]" = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        f = node.func
-        name = getattr(f, "id", None) or getattr(f, "attr", None)
-        if name != "Button":
-            continue
-        kw = {k.arg: k.value for k in node.keywords if k.arg}
-        if "tooltip" in kw:
-            continue                       # inline tooltip → covered
-        idv = kw.get("id")
-        if isinstance(idv, ast.Constant) and isinstance(idv.value, str):
-            if idv.value not in registry:
-                missing.append(idv.value)
-        else:
-            missing.append(f"<no-id @line {node.lineno}>")
-    return missing
+    return _scan_buttons()[0]
 
 
 class TestButtonTooltipToggle:
@@ -101,9 +124,21 @@ class TestButtonTooltipCoverage:
     A new button shipped tooltip-less fails this test, so coverage never rots."""
 
     def test_every_button_has_a_tooltip(self):
-        missing = _buttons_without_tooltips()
+        missing, total = _scan_buttons()
         assert not missing, (
             f"{len(missing)} button(s) lack a tooltip — add an inline tooltip= "
             f"(dynamic id) or a _BUTTON_TOOLTIPS entry (static id). "
             f"Offenders: {sorted(set(missing))}"
         )
+        assert total >= _MIN_BUTTONS_FOUND, (
+            f"the scanner found only {total} Button() calls across "
+            f"{len(_SCANNED)} modules — it has stopped matching, so "
+            f"'no offenders' means nothing. Check the glob and the AST shape."
+        )
+
+    def test_the_scanner_reads_the_modal_sibling_too(self):
+        """The specific blindness that let 21 buttons ship uncovered: the
+        scan read only the hub while the dialogs live in a sibling."""
+        names = {p.name for p in _SCANNED}
+        assert "splicecraft_modals.py" in names, names
+        assert "splicecraft.py" in names, names

@@ -303,7 +303,14 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   `422` / `ok: false` when every file failed, and then creates no collection,
   so a retry is not met with a 409; when only some failed it is `ok: true`
   with `partial: true`, the `failures` and a `warnings` line). **The scan is
-  the TOP LEVEL of the folder only — never recursive.** `n_failed` and
+  the TOP LEVEL of the folder only unless `recursive: true`** (on
+  `bulk-import-folder` and `create-collection` alike; it must be a real
+  boolean, else `400`). A recursive walk skips hidden and `__MACOSX` folders,
+  never enters a symlinked folder (it names it in `notices`), stops at a
+  500-folder budget and says so, as it does for a subfolder it could not
+  read; `failures[].path` is relative to the chosen folder (`a/bad.gb`), and
+  the response echoes `recursive`. The `422` carries the same split as a
+  success: `n_failed` / `failures` count files, `notices` the rest. `n_failed` and
   `failures` count FILES; anything that is a property of the folder rather
   than of a file arrives in `notices` (a string list) and leaves `n_failed`
   at 0 and `partial` unset. Two notices exist: a subfolder that holds files
@@ -313,7 +320,10 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   `_BULK_IMPORT_MAX_FILES` entry cap. A folder whose records all sit one
   level down therefore answers `422` with the subfolder named, instead of
   the pre-1.3.20 "0 imported, 0 failures" silence. `create-collection`
-  carries the same `notices` beside its own `n_failures`/`failures`. Also
+  carries the same `notices` beside its own `n_failures`/`failures`, and,
+  given a `folder` that yields nothing, now also answers `422` and creates
+  no collection (it used to create an empty one, so the retry was a `409`);
+  without a `folder` it still creates an empty collection. Also
   bulk export a
   collection — to any of those formats or a circular-map image
   (`png` / `svg`) — via `bulk-export-collection`, or export the
@@ -1428,6 +1438,12 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   project no longer exists answers `409` with nothing changed; unsaved work
   is saved into its own collection before anything is restored, and the
   whole restore holds the data lock, so no save can land in the middle.
+  Restoring the `settings` label keeps **this machine's** values for the keys
+  that decide egress, credentials and where code runs — the `allow_online_*`
+  gates, `searxng_base_url`, `hmm_db_allow_http`, the API keys and the
+  BABS/robot keys — and names them in `kept_local_settings`. Those keys are
+  outside the `set-setting` allowlist on purpose, and a whole-file restore
+  used to be a way around that.
 - **Settings** — get-settings, set-setting (allowlisted toggles only;
   a handful of settings — the Plasmidsaurus secret, the online-search
   egress gate `allow_online_search` — are deliberately NOT in the

@@ -1541,7 +1541,7 @@ from splicecraft_widgets import (  # noqa: E402
 # explicit migrations. Register one only when fields are *renamed*,
 # *split*, *merged*, or *deleted* — the cases where defaults can't
 # silently cover the gap.
-from typing import Any as _Any, Callable as _Callable, TYPE_CHECKING as _TYPE_CHECKING
+from typing import Any as _Any, Callable as _Callable, NamedTuple as _NamedTuple, TYPE_CHECKING as _TYPE_CHECKING
 
 if _TYPE_CHECKING:
     from Bio.SeqRecord import SeqRecord  # noqa: F401 (used in type-only annotations)
@@ -12003,7 +12003,8 @@ def _apply_entry_construction_history(
 _BULK_IMPORT_REASON_NAME_MAX = 60
 
 
-def _bulk_import_name_list(paths: "list[Path]", limit: int = 3) -> str:
+def _bulk_import_name_list(paths: "list[Path]", limit: int = 3,
+                           folder: "Path | None" = None) -> str:
     """Format up to `limit` path names for a folder-level failure reason.
 
     Each name is control-char scrubbed, then length-capped
@@ -12025,7 +12026,8 @@ def _bulk_import_name_list(paths: "list[Path]", limit: int = 3) -> str:
     for p in paths[:limit]:
         # Scrub BEFORE capping so the cap is not spent on characters
         # that are about to be removed.
-        name = _CONTROL_CHARS_RE.sub("", p.name)
+        shown_as = p.name if folder is None else _bulk_import_rel(p, folder)
+        name = _CONTROL_CHARS_RE.sub("", shown_as)
         if len(name) > _BULK_IMPORT_REASON_NAME_MAX:
             name = name[:_BULK_IMPORT_REASON_NAME_MAX - 1] + "…"
         shown.append(name)
@@ -12033,6 +12035,99 @@ def _bulk_import_name_list(paths: "list[Path]", limit: int = 3) -> str:
     if len(paths) > limit:
         out += f", … (+{len(paths) - limit} more)"
     return out
+
+
+# A per-FILE failure reason (parser text, often carrying the file's full
+# path) is filesystem-derived exactly as a name is, and with recursion the
+# path runs through every subfolder name on the way down. Same scrub as
+# `_bulk_import_name_list`, with a cap sized for a sentence, not a name.
+_BULK_IMPORT_REASON_MAX = 240
+
+
+def _bulk_import_clean_text(text: object,
+                            cap: int = _BULK_IMPORT_REASON_MAX) -> str:
+    """Control-char scrub then length cap, for anything filesystem-derived
+    that reaches a toast, agent JSON or a terminal (issue #31, round 2)."""
+    s = _CONTROL_CHARS_RE.sub("", str(text))
+    return s if len(s) <= cap else s[:cap - 1] + "…"
+
+
+def _bulk_import_rel(path: Path, folder: Path) -> str:
+    """`path` as the user would recognise it in a folder import: relative to
+    the chosen folder (`sub1/a.gb`), so two `a.gb` in different subfolders
+    stay tellable apart. Falls back to the bare name."""
+    try:
+        return path.relative_to(folder).as_posix()
+    except ValueError:
+        return path.name
+
+
+# Folders a folder import never walks into, recursive or not: hidden ones
+# (`.git`, `.venv`, `.Trash`, …) by their leading dot, and macOS's
+# `__MACOSX` resource-fork folder, whose `._name.dna` files are not .dna
+# files. The not-recursive probe and the recursive walk apply the SAME rule
+# (`_bulk_import_dir_policy`), which is what keeps the notice's count and a
+# recursive import's result the same files (issue #31, round 2).
+_BULK_IMPORT_SKIP_DIR_NAMES = frozenset({"__MACOSX"})
+
+
+def _bulk_import_data_real() -> str:
+    """Resolved path of SpliceCraft's own data folder, for
+    `_bulk_import_dir_policy`; '' when it cannot be resolved."""
+    try:
+        return os.path.realpath(_state._DATA_DIR)
+    except (OSError, ValueError, TypeError):
+        return ""
+
+
+def _bulk_import_dir_policy(path: Path, data_real: str) -> str:
+    """How a folder import treats the subfolder `path`:
+
+      * "walk" — an ordinary folder.
+      * "skip" — hidden, or macOS metadata: skipped SILENTLY, by design.
+      * "link" — a symlink (or Windows junction): never followed, because a
+        `sub -> /` link would walk the import out of the folder the user
+        picked. Reported, so a linked folder of records is not mistaken
+        for an empty one.
+      * "data" — SpliceCraft's own data folder: never imported from, since
+        its blobs and `.dna` originals would come back as plasmids.
+        Reported.
+    """
+    name = path.name
+    if name.startswith(".") or name in _BULK_IMPORT_SKIP_DIR_NAMES:
+        return "skip"
+    try:
+        if os.path.islink(path):
+            return "link"
+        isjunction = getattr(os.path, "isjunction", None)
+        if isjunction is not None and isjunction(path):
+            return "link"
+    except OSError:
+        return "link"
+    if data_real:
+        try:
+            if os.path.realpath(path) == data_real:
+                return "data"
+        except (OSError, ValueError):
+            pass
+    return "walk"
+
+
+def _bulk_import_wanted_file(name: str) -> bool:
+    """A file a folder walk takes: an importable extension, and not a macOS
+    AppleDouble `._name` resource fork (which carries the real file's
+    extension but none of its content)."""
+    return (not name.startswith("._")
+            and os.path.splitext(name)[1].lower() in _BULK_IMPORT_EXTS)
+
+
+def _bulk_import_original_taken(entry_id: str, data: bytes) -> bool:
+    """True when `entry_id` already owns a `.dna` original with DIFFERENT
+    bytes. The original is stored under the entry id, so writing ours there
+    would destroy another plasmid's round-trip data. Identical bytes (the
+    same file imported again) are not a clash."""
+    existing = _load_dna_original(entry_id)
+    return existing is not None and existing != data
 
 
 def _bulk_import_peek_subdirs(
@@ -12067,6 +12162,7 @@ def _bulk_import_peek_subdirs(
     unreadable: list[Path] = []
     budget = _BULK_IMPORT_SUBDIR_PEEK_DIRS
     truncated = False
+    data_real = _bulk_import_data_real()
     for sub in subdirs:
         if budget <= 0:
             # Abandoning a whole subfolder unchecked.
@@ -12074,23 +12170,153 @@ def _bulk_import_peek_subdirs(
             break
         errs: "list[OSError]" = []
         n_files = 0
-        for _root, dirnames, filenames in os.walk(
+        for root, dirnames, filenames in os.walk(
                 sub, onerror=errs.append, followlinks=False):
-            budget -= 1
-            n_files += sum(
-                1 for f in filenames
-                if os.path.splitext(f)[1].lower() in _BULK_IMPORT_EXTS
-            )
-            if budget <= 0 and dirnames:
-                # Abandoning this subfolder's own children.
+            if budget <= 0:
+                # The budget bounds LISTINGS, so stop the walk outright.
+                # Pruning `dirnames` (the pre-2026-12-17 form, and only when
+                # the current folder had children) left os.walk listing every
+                # sibling already queued: 1,200 leaf subfolders took 1,202
+                # listings against a budget of 500, and the notice then
+                # counted files a recursive import could never reach.
                 truncated = True
-                dirnames[:] = []
                 break
+            budget -= 1
+            n_files += sum(1 for f in filenames
+                           if _bulk_import_wanted_file(f))
+            # The SAME rule the recursive walk applies, so the count here
+            # is what ticking Include subfolders would actually import.
+            dirnames[:] = [
+                d for d in dirnames
+                if _bulk_import_dir_policy(Path(root) / d, data_real) == "walk"
+            ]
         if n_files:
             hits.append((sub, n_files))
         elif errs:
             unreadable.append(sub)
     return hits, truncated, unreadable
+
+
+class _BulkWalk(_NamedTuple):
+    """What `_bulk_import_walk` found. See its docstring."""
+    paths: "list[Path]"
+    truncated: bool
+    unreadable: "list[Path]"
+    capped: bool
+    top_error: "OSError | None"
+    linked: "list[Path]"
+    data_skipped: bool
+
+
+def _bulk_import_walk(folder: Path) -> _BulkWalk:
+    """Every importable file under `folder`, for an OPT-IN recursive import.
+
+    Issue #31, round 2: the not-recursive notice named the subfolders and
+    counted their records, and then nothing would import them. This walk
+    applies the probe's own folder rule (`_bulk_import_dir_policy`: hidden
+    and `__MACOSX` folders skipped, symlinked folders and the data folder
+    never entered) and its `_BULK_IMPORT_SUBDIR_PEEK_DIRS` budget, so a
+    recursive import takes what that notice counted. `followlinks=False`
+    is kept as a second guard. Only files with an importable extension are
+    returned (and no `._name` AppleDouble forks), so a `.git` full of
+    objects cannot use up `_BULK_IMPORT_MAX_FILES` before the plasmids are
+    reached; the caller's `lstat` + `S_ISREG` pre-filter then refuses
+    symlinks and special files exactly as it does at the top level.
+
+    Fields of the result:
+      * `paths` — the top level first, then each subfolder in sorted
+        order with its files sorted, so the import order (and the `_2`,
+        `_3` id suffixes) is the same on every run.
+      * `truncated` — the directory budget ran out with folders unlisted.
+        The walk STOPS there rather than pruning one branch, because
+        os.walk would otherwise still list every queued sibling.
+      * `unreadable` — subfolders that raised while being listed.
+      * `capped` — more than `_BULK_IMPORT_MAX_FILES` importable files
+        were found; `paths` holds the first that many.
+      * `top_error` — `folder` itself could not be listed.
+      * `linked` — symlinked (or junction) subfolders, never followed.
+      * `data_skipped` — SpliceCraft's own data folder sat inside `folder`.
+    """
+    paths: list[Path] = []
+    errs: "list[OSError]" = []
+    linked: list[Path] = []
+    data_skipped = False
+    budget = _BULK_IMPORT_SUBDIR_PEEK_DIRS
+    truncated = capped = False
+    data_real = _bulk_import_data_real()
+    for root, dirnames, filenames in os.walk(
+            folder, onerror=errs.append, followlinks=False):
+        here = Path(root)
+        if here != folder:
+            if budget <= 0:
+                truncated = True
+                break
+            budget -= 1
+        keep: list[str] = []
+        for d in sorted(dirnames):
+            policy = _bulk_import_dir_policy(here / d, data_real)
+            if policy == "walk":
+                keep.append(d)
+            elif policy == "link":
+                linked.append(here / d)
+            elif policy == "data":
+                data_skipped = True
+        dirnames[:] = keep
+        for name in sorted(filenames):
+            if not _bulk_import_wanted_file(name):
+                continue
+            if len(paths) >= _BULK_IMPORT_MAX_FILES:
+                capped = True
+                break
+            paths.append(here / name)
+        if capped:
+            break
+    unreadable: list[Path] = []
+    for exc in errs:
+        failed = Path(getattr(exc, "filename", None) or folder)
+        if failed == folder:
+            return _BulkWalk([], False, [], False, exc, [], False)
+        unreadable.append(failed)
+    return _BulkWalk(paths, truncated, unreadable, capped, None, linked,
+                     data_skipped)
+
+
+def _bulk_import_nothing_reason(
+    folder: Path,
+    failures: "list[tuple[Path, str]]",
+) -> str:
+    """Why a folder import yielded nothing, phrased from what happened.
+
+    Shared by `bulk-import-folder` and `create-collection`, which both
+    refuse to create an empty collection. A folder-level notice (a
+    skipped subfolder, the entry cap) is not a file and was not unread,
+    so counting it as "N file(s) could not be read" would send the caller
+    looking for corrupt files that do not exist."""
+    bad_files, folder_notes = _bulk_import_split_failures(folder, failures)
+    notes = "; ".join(r for _, r in folder_notes)
+    if bad_files and folder_notes:
+        return (f"{len(bad_files)} file(s) could not be read and {notes}; "
+                f"see `failures`")
+    if bad_files:
+        return f"{len(bad_files)} file(s) could not be read; see `failures`"
+    if folder_notes:
+        return notes
+    return ("it holds no importable files (.dna / GenBank / .embl / "
+            "FASTA / FASTQ / .ab1 / GFF3)")
+
+
+def _bulk_import_failures_json(
+    folder: Path,
+    bad_files: "list[tuple[Path, str]]",
+    limit: int = 25,
+) -> "list[dict]":
+    """Per-FILE failures for agent JSON: the path relative to the chosen
+    folder (so `a/dup.gb` and `b/dup.gb` stay distinct) and a reason that is
+    control-char scrubbed and length-capped, since both are filesystem-
+    derived and a CLI client prints them (issue #31, round 2)."""
+    return [{"path": _bulk_import_clean_text(_bulk_import_rel(p, folder), 160),
+             "reason": _bulk_import_clean_text(r)}
+            for p, r in bad_files[:limit]]
 
 
 def _bulk_import_split_failures(
@@ -12122,13 +12348,22 @@ def _bulk_import_folder(
     folder: Path,
     *,
     progress_cb: "_Callable | None" = None,
+    recursive: bool = False,
 ) -> "tuple[list[dict], list[tuple[Path, str]]]":
     """Scan the TOP LEVEL of `folder` for importable files and load each.
 
-    NOT recursive — `iterdir()`, one level, by design (see the
+    NOT recursive by default — `iterdir()`, one level (see the
     folder-level reporting at the end of this function). The old
     docstring opened "Walk `folder` …", which read as recursive and
     was half of issue #31: the code was right and the word was wrong.
+
+    `recursive=True` is the explicit opt-in (issue #31, round 2: the
+    notice counted the records a subfolder held and nothing would import
+    them). It walks via `_bulk_import_walk` — never into a symlinked
+    folder, under the same directory budget the notice's probe uses — and
+    every file it finds goes through the same per-file checks as a
+    top-level one. The `_BULK_IMPORT_MAX_FILES` cap then counts FILES
+    across the whole tree.
 
     Returns (entries, failures). Each file is loaded independently —
     a single corrupt file doesn't abort the batch. Entries are deduped
@@ -12173,33 +12408,60 @@ def _bulk_import_folder(
 
     # Read the directory once. Permission / not-found / disappeared-during-
     # selection: surface as one folder-level failure rather than crash.
-    try:
-        children = sorted(folder.iterdir())
-    except (OSError, PermissionError) as exc:
-        _log.warning("bulk_import: cannot read folder %s: %s", folder, exc)
-        return [], [(folder, f"could not read folder: {exc}")]
-    if len(children) > _BULK_IMPORT_MAX_FILES:
-        _log.warning(
-            "bulk_import: folder %s has %d entries; scanning only the first "
-            "%d (cap)", folder, len(children), _BULK_IMPORT_MAX_FILES,
-        )
-        failures.append((
-            folder,
-            f"folder has {len(children)} entries — only the first "
-            f"{_BULK_IMPORT_MAX_FILES} were scanned; import in smaller "
-            f"batches to load the rest",
-        ))
-        children = children[:_BULK_IMPORT_MAX_FILES]
+    data_real = _bulk_import_data_real()
+    walk = _BulkWalk([], False, [], False, None, [], False)
+    if recursive:
+        walk = _bulk_import_walk(folder)
+        if walk.top_error is not None:
+            _log.warning("bulk_import: cannot read folder %s: %s",
+                         folder, walk.top_error)
+            return [], [(folder, f"could not read folder: {walk.top_error}")]
+        children = list(walk.paths)
+        if walk.capped:
+            _log.warning(
+                "bulk_import: folder %s holds more than %d importable files "
+                "with its subfolders; scanning only the first %d (cap)",
+                folder, _BULK_IMPORT_MAX_FILES, _BULK_IMPORT_MAX_FILES,
+            )
+            failures.append((
+                folder,
+                f"this folder and its subfolders hold more than "
+                f"{_BULK_IMPORT_MAX_FILES} importable files — only the first "
+                f"{_BULK_IMPORT_MAX_FILES} were scanned; import in smaller "
+                f"batches to load the rest",
+            ))
+    else:
+        try:
+            children = sorted(folder.iterdir())
+        except (OSError, PermissionError) as exc:
+            _log.warning("bulk_import: cannot read folder %s: %s",
+                         folder, exc)
+            return [], [(folder, f"could not read folder: {exc}")]
+        if len(children) > _BULK_IMPORT_MAX_FILES:
+            _log.warning(
+                "bulk_import: folder %s has %d entries; scanning only the "
+                "first %d (cap)", folder, len(children),
+                _BULK_IMPORT_MAX_FILES,
+            )
+            failures.append((
+                folder,
+                f"folder has {len(children)} entries — only the first "
+                f"{_BULK_IMPORT_MAX_FILES} were scanned; import in smaller "
+                f"batches to load the rest",
+            ))
+            children = children[:_BULK_IMPORT_MAX_FILES]
 
     # Pre-filter to importable files so `progress_cb` gets a stable
     # total and can drive a determinate progress bar. Per-file stat
     # failures (broken symlinks, special files) still become per-file
     # failures but don't pollute the progress denominator.
     importable: list[Path] = []
-    # Refused entries worth telling the user about (issue #31). Both are
+    # Refused entries worth telling the user about (issue #31). All are
     # REPORTING accumulators only — nothing here relaxes a refusal.
     subdirs: list[Path] = []          # real directories (not symlinks to one)
     refused_special: list[Path] = []  # symlink/fifo/device w/ importable ext
+    linked_dirs: list[Path] = list(walk.linked)   # symlinked folders
+    data_skipped = walk.data_skipped
     for path in children:
         # Sweep #10 (2026-05-20): `lstat` + `S_ISREG` refuses symlinks
         # outright. Pre-fix `path.is_file()` and `path.stat()` both
@@ -12213,7 +12475,8 @@ def _bulk_import_folder(
         except OSError as exc:
             failures.append((path, f"lstat failed: {exc}"))
             continue
-        from stat import S_ISREG as _S_ISREG, S_ISDIR as _S_ISDIR
+        from stat import (S_ISREG as _S_ISREG, S_ISDIR as _S_ISDIR,
+                          S_ISLNK as _S_ISLNK)
         if not _S_ISREG(st.st_mode):
             # Could be a symlink, device, fifo, dir, socket — none
             # is acceptable. Symlinks specifically would be a
@@ -12225,19 +12488,49 @@ def _bulk_import_folder(
             # reporting below can say so. `S_ISDIR` on the *lstat*
             # result keeps the Sweep #10 posture exactly: a symlink to
             # a directory is a symlink, not a directory, so it is
-            # refused AND counted as a special file, never peeked into.
+            # refused and never peeked into.
             if _S_ISDIR(st.st_mode):
-                subdirs.append(path)
+                # Recursive mode lists FILES only, so a directory here
+                # means a listed file was replaced by a folder mid-import:
+                # not a subfolder the user declined to enter, and it must
+                # not produce the "not recursive" notice (issue #31,
+                # round 2). In top-level mode the probe applies the same
+                # folder rule the recursive walk does.
+                if not recursive:
+                    policy = _bulk_import_dir_policy(path, data_real)
+                    if policy == "walk":
+                        subdirs.append(path)
+                    elif policy == "data":
+                        data_skipped = True
+                    # "skip" (hidden, `__MACOSX`): silent by design.
+            elif (not recursive and _S_ISLNK(st.st_mode)
+                    and os.path.isdir(path)):
+                # A symlinked FOLDER: never followed (it could point
+                # anywhere), but said, so a linked folder of records does
+                # not read as an empty one (issue #31, round 2).
+                linked_dirs.append(path)
             elif path.suffix.lower() in _BULK_IMPORT_EXTS:
                 # A symlink / fifo / device that LOOKS importable. Only
                 # flagged when the extension matches, so we stay quiet
                 # about the unrelated symlinks a real folder carries.
                 refused_special.append(path)
             continue
-        if path.suffix.lower() not in _BULK_IMPORT_EXTS:
+        if not _bulk_import_wanted_file(path.name):
             continue
         importable.append(path)
     total = len(importable)
+
+    # Recursive mode only: `followlinks=False` holds while WALKING, but the
+    # per-file `lstat` below checks only a path's LAST component, so a
+    # subfolder swapped for a symlink after the walk would let a file from
+    # elsewhere be loaded. Each file must still resolve inside `folder`.
+    folder_prefix = ""
+    if recursive:
+        try:
+            _fr = os.path.realpath(folder)
+            folder_prefix = _fr if _fr.endswith(os.sep) else _fr + os.sep
+        except (OSError, ValueError):
+            folder_prefix = ""
 
     for i, path in enumerate(importable, start=1):
         ok = False
@@ -12265,6 +12558,18 @@ def _bulk_import_folder(
                     f"{_BULK_IMPORT_MAX_BYTES:,}). Skipping to avoid OOM.",
                 ))
                 continue
+            if folder_prefix:
+                try:
+                    _real = os.path.realpath(path)
+                except (OSError, ValueError):
+                    _real = ""
+                if not _real.startswith(folder_prefix):
+                    failures.append((
+                        path,
+                        "moved outside the chosen folder during the import "
+                        "(refused)",
+                    ))
+                    continue
             try:
                 fastq_records: "list | None" = None
                 if _is_fasta_path(str(path)):
@@ -12306,6 +12611,15 @@ def _bulk_import_folder(
                 sub_names = (_multi_record_entry_names(records_to_emit, path)
                              if len(records_to_emit) > 1
                              else [None] * len(records_to_emit))
+                # The original `.dna` bytes, read once: they choose the id
+                # (below) and become the round-trip sidecar.
+                dna_bytes: "bytes | None" = None
+                if path.suffix.lower() == ".dna":
+                    try:
+                        dna_bytes = path.read_bytes()
+                    except OSError as exc:
+                        _log.warning("dna sidecar: read failed for "
+                                       "%s during import: %s", path, exc)
                 primary_entry_id: "str | None" = None
                 for sub_rec, sub_name in zip(records_to_emit, sub_names):
                     if _seq_len(sub_rec) == 0:
@@ -12315,9 +12629,25 @@ def _bulk_import_folder(
                         history_xml=history_xml if sub_rec is rec else None,
                         name=sub_name,
                     )
+                    if recursive and path.parent != folder:
+                        # `sub1/a.gb`, not `a.gb`: two same-named files in
+                        # different subfolders stay tellable apart.
+                        entry["source"] = (
+                            f"file:{_bulk_import_rel(path, folder)}")
                     base_id = entry["id"]
                     n = 1
-                    while entry["id"] in seen_ids:
+                    # An id that already owns DIFFERENT original `.dna` bytes
+                    # is taken even if nothing in this batch uses it. This
+                    # runs BEFORE any caller decides to keep the collection,
+                    # so an import later refused ("already exists") or
+                    # cancelled used to overwrite another plasmid's original
+                    # here — unrecoverably; sidecars have no `.bak`. Subfolder
+                    # imports make same-named `.dna` files routine (issue
+                    # #31, round 2).
+                    while (entry["id"] in seen_ids
+                           or (sub_rec is rec and dna_bytes is not None
+                               and _bulk_import_original_taken(
+                                   entry["id"], dna_bytes))):
                         n += 1
                         entry["id"] = f"{base_id}_{n}"
                     seen_ids.add(entry["id"])
@@ -12337,13 +12667,16 @@ def _bulk_import_folder(
                 # lets us round-trip back to .dna later by splicing
                 # fresh history into the original byte stream. Only
                 # attempted for .dna files; failures are non-fatal.
-                if (path.suffix.lower() == ".dna"
-                        and primary_entry_id is not None):
+                if dna_bytes and primary_entry_id is not None:
                     try:
-                        original_bytes = path.read_bytes()
-                        _save_dna_original(primary_entry_id, original_bytes)
-                    except OSError as exc:
-                        _log.warning("dna sidecar: read failed for "
+                        _save_dna_original(primary_entry_id, dna_bytes)
+                    except (OSError, RuntimeError) as exc:
+                        # Non-fatal, like every sidecar failure: the entry is
+                        # fine. RuntimeError is the write chokepoint refusing
+                        # an unauthorised caller; escaping, it landed in the
+                        # `except Exception` below and counted an entry that
+                        # had ALREADY been kept as a failed file too.
+                        _log.warning("dna sidecar: save failed for "
                                        "%s during import: %s", path, exc)
                 ok = True
             except Exception as exc:
@@ -12428,11 +12761,14 @@ def _bulk_import_folder(
         if hits:
             n_files = sum(n for _, n in hits)
             names = _bulk_import_name_list([p for p, _ in hits])
+            # Names the opt-in (issue #31, round 2): this sentence used to
+            # count the records and then offer only the slow way to them.
             failures.append((
                 folder,
                 f"{n_files} importable file(s) in {len(hits)} subfolder(s) "
                 f"were NOT imported ({names}) — folder import is not "
-                f"recursive; select each subfolder individually"
+                f"recursive: turn on Include subfolders (recursive), or "
+                f"select each subfolder individually"
                 + (f". Stopped checking after "
                    f"{_BULK_IMPORT_SUBDIR_PEEK_DIRS} subfolders, so there "
                    f"may be more" if peek_truncated else ""),
@@ -12456,13 +12792,44 @@ def _bulk_import_folder(
                 f"for importable files "
                 f"({_bulk_import_name_list(unreadable)})",
             ))
+    # Recursive mode's own limits, and what neither mode walks into. None may
+    # read as "checked, and nothing more there": that is the silence issue
+    # #31 was about. Names are shown relative to the chosen folder, since a
+    # recursive import can meet the same leaf name in several places.
+    if walk.truncated:
+        failures.append((
+            folder,
+            f"stopped listing subfolders after "
+            f"{_BULK_IMPORT_SUBDIR_PEEK_DIRS}, so records deeper in this "
+            f"folder may not have been imported",
+        ))
+    if walk.unreadable:
+        failures.append((
+            folder,
+            f"{len(walk.unreadable)} subfolder(s) could not be read, so "
+            f"anything in them was not imported "
+            f"({_bulk_import_name_list(walk.unreadable, folder=folder)})",
+        ))
+    if linked_dirs:
+        failures.append((
+            folder,
+            f"{len(linked_dirs)} symlinked folder(s) were not followed "
+            f"({_bulk_import_name_list(linked_dirs, folder=folder)}) — "
+            f"a link can point anywhere; select the folder it points to",
+        ))
+    if data_skipped:
+        failures.append((
+            folder,
+            "skipped SpliceCraft's own data folder inside this one — its "
+            "stored files are not plasmids to import",
+        ))
     if refused_special:
         # Symlinks (and fifos/devices) carrying an importable extension.
         # Sweep #10 refuses these for real security reasons and that does
         # not change — but a user who symlinked their .gb files into one
         # folder currently gets 0 imports and total silence, which is the
         # same defect as the subfolder case.
-        names = _bulk_import_name_list(refused_special)
+        names = _bulk_import_name_list(refused_special, folder=folder)
         failures.append((
             folder,
             f"{len(refused_special)} entr{'y' if len(refused_special) == 1 else 'ies'} "
@@ -25911,12 +26278,15 @@ class LibraryPanel(Widget):
                            and getattr(modal_ref, "_worker_result", None)
                                 is not None
                            else None)
+                recursive = bool(getattr(modal_ref, "_recursive", False))
                 if cached is not None:
                     entries, failures = cached
                 else:
-                    entries, failures = _bulk_import_folder(folder)
+                    entries, failures = _bulk_import_folder(
+                        folder, recursive=recursive)
                 plasmids = entries
-                description = f"Bulk imported from {folder}"
+                description = (f"Bulk imported from {folder}"
+                               + (" and its subfolders" if recursive else ""))
                 n_ok = len(entries)
                 # markup=False so a hostile filename / folder path with
                 # Rich tags ([red]…[/]) renders literally instead of
@@ -25954,7 +26324,8 @@ class LibraryPanel(Widget):
                     # folder-level names: a FILENAME is filesystem-
                     # derived too, so a 4 KB name or an embedded U+202E
                     # reached this toast exactly as a directory name did.
-                    tail = _bulk_import_name_list([p for p, _ in bad_files])
+                    tail = _bulk_import_name_list([p for p, _ in bad_files],
+                                                  folder=folder)
                     summary = f"Imported {n_ok}, failed {n_bad}: {tail}"
                     if notes_txt:
                         summary += f". {notes_txt}"
@@ -25985,18 +26356,34 @@ class LibraryPanel(Widget):
                         if n_bad:
                             reason += f" ({n_bad} file(s) also failed)"
                     elif n_bad == 1:
-                        reason = f"{bad_files[0][0].name}: {bad_files[0][1]}"
+                        # Scrubbed + capped like every other filesystem-
+                        # derived string here: the reason is parser text
+                        # that usually carries the file's full path, and a
+                        # recursive import puts every subfolder name in it.
+                        reason = (
+                            f"{_bulk_import_name_list([bad_files[0][0]], folder=folder)}"
+                            f": {_bulk_import_clean_text(bad_files[0][1])}")
                     else:
                         reason = f"{n_bad} file(s) failed to import"
                     self.app.notify(
-                        f"Import failed: {reason}",
+                        f"Import failed: {reason} — no collection was "
+                        f"created",
                         severity="error", timeout=8, markup=False,
                     )
                 else:
                     self.app.notify(
-                        f"No importable files found in {folder}.",
+                        f"No importable files found in {folder} — no "
+                        f"collection was created.",
                         severity="warning", markup=False,
                     )
+                if not entries:
+                    # Create NOTHING when the folder yielded nothing (issue
+                    # #31, round 2). Committing the empty collection anyway
+                    # meant that fixing the folder — or ticking Include
+                    # subfolders — and trying the same name again was refused
+                    # as "already exists". The agent's `bulk-import-folder`
+                    # stopped doing this on 2026-09-22; this path never did.
+                    return
             new_coll = {
                 "name":        str(name or "").strip(),
                 "description": description,
@@ -28897,8 +29284,8 @@ an `Alt+…` binding does nothing, see **Diagnostics & help** at the bottom.*
 
 | Key | Action |
 |---|---|
-| `Ctrl+/` | Find a feature by name / type and jump the cursor to it |
-| `Ctrl+Shift+X` | Export the selected region (FASTA / GenBank, DNA or protein) |
+| `Ctrl+/` · `Ctrl+_` | Find a feature by name / type and jump the cursor to it (also File ▸ *Find feature in this plasmid*) |
+| `Alt+Shift+X` | Export the selected region (FASTA / GenBank, DNA or protein); also File ▸ *Export selection* |
 | `F6` | Construction-history viewer for the loaded plasmid |
 | `l` | Toggle feature connector lines |
 | `r` | Toggle the restriction-site overlay |
@@ -29051,6 +29438,11 @@ leaves the other composing characters; with the key unset Ghostty decides by
 keyboard layout, so `ghostty +show-config | grep option-as-alt` is worth a
 look before assuming. The keystroke itself never changes — `Alt+K` is still
 `Alt+K`; only whether the terminal hands it over does.
+
+**If `Ctrl+/` does nothing on the main screen**, the terminal isn't sending
+it, and Terminal.app is reported not to. Press `Ctrl+_` instead (Ctrl, Shift
+and the minus key on a US layout), which opens **Find feature** the same way,
+or use File ▸ *Find feature in this plasmid*.
 """
 
 
@@ -33102,7 +33494,11 @@ class ExportCommercialSaaSModal(ModalScreen):
             has_history = bool(self._entry.get("history_xml"))
             hist_label = (" + history" if has_history
                           else " (no construction history)")
-            yield Label(f"[{name}]  {bp} bp{hist_label}")
+            # markup=False: the name is whatever the user typed, and a
+            # bracket run that happens to parse as a Rich style was
+            # swallowed whole — `EGFP [green]` rendered as `EGFP `
+            # (audit 2026-12-17). Same fix FastaExportModal already has.
+            yield Label(f"[{name}]  {bp} bp{hist_label}", markup=False)
             yield Static(
                 f"Save in: [b]{self._selected_dir}[/b]",
                 id="export-dir", markup=True,
@@ -33240,7 +33636,12 @@ class ExportGenBankModal(ModalScreen):
             name = getattr(self._record, "name", "") or "plasmid"
             bp = len(getattr(self._record, "seq", "") or "")
             feats = len(getattr(self._record, "features", []) or [])
-            yield Label(f"[{name}]  {bp} bp, {feats} features")
+            # markup=False: the name is whatever the user typed, and a
+            # bracket run that happens to parse as a Rich style was
+            # swallowed whole — `EGFP [green]` rendered as `EGFP `
+            # (audit 2026-12-17). Same fix FastaExportModal already has.
+            yield Label(f"[{name}]  {bp} bp, {feats} features",
+                        markup=False)
             yield Static(
                 f"Save in: [b]{self._selected_dir}[/b]",
                 id="export-dir", markup=True,
@@ -33428,9 +33829,13 @@ class GffExportModal(ModalScreen):
             n = len(self._record.seq) if self._record else 0
             f = len([fe for fe in (self._record.features or [])
                      if fe.type != "source"]) if self._record else 0
+            # markup=False: the name is whatever the user typed, and a
+            # bracket run that happens to parse as a Rich style was
+            # swallowed whole — `EGFP [green]` rendered as `EGFP `
+            # (audit 2026-12-17). Same fix FastaExportModal already has.
             yield Label(
-                f"[{self._record.name or self._record.id or '?'}]  "
-                f"{n} bp · {f} feature(s)"
+                f"[{PlasmidApp._record_display_name(self._record)}]  "
+                f"{n} bp · {f} feature(s)", markup=False,
             )
             yield Static(
                 f"Save in: [b]{self._selected_dir}[/b]",
@@ -33566,6 +33971,24 @@ class SelectionExportModal(ModalScreen):
     DNA annotations rebased onto residue coordinates. So protein exports as
     FASTA, and GenBank is offered only for nucleotide — where it earns its
     place by carrying the annotations.
+    """
+
+    # This modal shipped with issue #29 carrying NO CSS at all, so it painted
+    # as a borderless, un-centred, full-bleed wall of text with the buttons
+    # hugging column 0 at four different widths, while every sibling export
+    # dialog draws a centred box (audit 2026-12-17). The rules below match
+    # `MigrateImportConfirmModal`'s shape, which is the house pattern for a
+    # small chooser. `#sel-export-btns` is a Vertical of four full-width
+    # buttons, so it is `height: auto` rather than the usual `height: 3`.
+    DEFAULT_CSS = """
+    #sel-export-box { width: 72; max-width: 95%; height: auto; max-height: 90%;
+        background: $surface; border: solid $primary; padding: 1 2; }
+    #sel-export-title { background: $primary-darken-2; color: $text;
+        padding: 0 1; margin-bottom: 1; text-align: center; }
+    #sel-export-span { margin-bottom: 1; }
+    #sel-export-basis { color: $text-muted; margin-bottom: 1; }
+    #sel-export-btns { height: auto; }
+    #sel-export-btns Button { width: 100%; margin-bottom: 1; }
     """
 
     # Chooses only; the modal it chains to does the filesystem work and
@@ -37361,6 +37784,10 @@ _BABS_REMEMBER_TOOL = {"type": "function", "function": {
 # batch's writes are approved ONCE (physical robot motion is never bundled — it
 # keeps its own per-call confirm).
 _BABS_BATCH_MAX_CALLS = 25
+# How much of a single write's request body the approval modal renders. The
+# box scrolls, so this is a render budget, not a decision budget — anything
+# past it is COUNTED and named in the dialog rather than silently dropped.
+_BABS_APPROVAL_BODY_MAX = 1500
 _BABS_BATCH_TOOL = {"type": "function", "function": {
     "name": "splicecraft_batch",
     "description": (
@@ -38249,11 +38676,45 @@ _BABS_TAINTING_ENDPOINTS = frozenset({
 # COMPOSED asks first in every autonomy mode, read-only included — reads are
 # exactly how a steered model would carry data OUT (the query string of an
 # address it made up), and taint only ever gated writes.
-_BABS_URL_EGRESS_ENDPOINTS = frozenset({"read-url", "ingest-url"})
+# `add-hmm-database` belongs here for the same reason: it takes a `url` the
+# model can compose and `download-hmm-database` then fetches it. Being a write
+# it was already refused in read-only and asked in `ask` mode, but in `auto` on
+# an untainted turn it registered a model-chosen address silently — and the
+# REGISTRATION is the composition point, so gating it covers the later download
+# too (audit 2026-12-17). The `url` key is what this gate reads, so a URL the
+# user typed or a search returned still runs as asked.
+_BABS_URL_EGRESS_ENDPOINTS = frozenset({"read-url", "ingest-url",
+                                         "add-hmm-database"})
 # Endpoints whose RESULTS count as the source of a URL the model may then open.
 _BABS_URL_SOURCE_ENDPOINTS = frozenset({
     "web-search", "wikipedia-search", "literature-search", "patent-search",
     "fpbase-search", "genbank-search", "uniprot-search", "reference-lookup",
+})
+# Endpoints that carry data OUT of this machine on a payload the MODEL wrote:
+# a query string, or — for the two BLAST/HMMER ones — the sequence itself.
+#
+# `_BABS_URL_EGRESS_ENDPOINTS` above states the rule and the reason ("reads are
+# exactly how a steered model would carry data OUT ... and taint only ever
+# gated writes") and then applies it to two endpoints, while these eleven, which
+# are the ones that actually ship content, were gated by neither branch: they
+# are reads, so the `if write:` block never saw them, and they are not URL
+# fetches, so the egress block never saw them either. They ran with no prompt in
+# every autonomy mode, read-only included (audit 2026-12-17).
+#
+# Gated on TAINT rather than always-ask, deliberately. An untainted turn is the
+# user's own question and must not nag — the whole point of the lookups is that
+# they are quick. A tainted turn has already read text somebody else wrote,
+# which is the exfiltration case and the only one worth a question. The
+# strictest reading would always ask for `blast-online` / `hmmer-web`, whose
+# payload is the user's own construct; that is a UX call, not a correctness one.
+#
+# These still need the human to have armed `allow_online_search` /
+# `allow_online_lookups` first — this is the second key, not the first.
+_BABS_DATA_EGRESS_ENDPOINTS = frozenset({
+    "blast-online", "hmmer-web",        # ship the SEQUENCE
+    "web-search", "wikipedia-search", "literature-search", "patent-search",
+    "fpbase-search", "genbank-search", "uniprot-search", "taxon-search",
+    "reference-lookup",                 # ship a model-written query string
 })
 _BABS_URL_RE = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
 _BABS_URL_TRAILING = ".,;:!?)]}>'\""
@@ -38366,8 +38827,14 @@ _BABS_NEGATED_RE = re.compile(
 # question Babs asked — "Want me to save them to your library?" — and without
 # it a yes to her own offer read as no request at all: the save gate refused
 # the very save she had offered.
+# `please` is NOT here. It is a politeness marker, not an agreement: once Babs
+# had offered to save, "please check the GC content of the forward one" matched,
+# re-injected her save question, and the gate read a save request out of a
+# message that asked for something else (audit 2026-12-17). Every real
+# affirmation that opens with it ("yes please", "please do it") still matches on
+# its other word.
 _BABS_AFFIRM_RE = re.compile(
-    r"^\W*(?:yes|yeah|yep|yup|sure|ok|okay|please|do\s+it|go\s+ahead|go\s+for\s+it|"
+    r"^\W*(?:yes|yeah|yep|yup|sure|ok|okay|do\s+it|go\s+ahead|go\s+for\s+it|"
     r"sounds\s+good|absolutely|definitely)\b", re.IGNORECASE)
 
 
@@ -38380,10 +38847,19 @@ def _babs_effective_request(query, prev_reply) -> str:
     they open with a yes — the last question Babs asked them, as a statement
     ("Yes to: …"), since that is what they agreed to."""
     q = str(query or "")
-    if _BABS_AFFIRM_RE.match(q):
-        asked = re.findall(r"[^.!?\n]*\?", str(prev_reply or ""))
-        if asked:
-            q = f"{q}\nYes to: {asked[-1].strip()}"
+    if not _BABS_AFFIRM_RE.match(q):
+        return q
+    # A message that opens with a yes and then negates is a REFUSAL, and the
+    # appended question must not overrule it. The negation strip runs per
+    # clause downstream, so it removes "don't save them" from the user's own
+    # words while the re-injected "Yes to: …save them to your library?" sails
+    # past it — "yes, but don't save them" was read as consent to save
+    # (audit 2026-12-17). Nothing is appended, so the user's words stand alone.
+    if _BABS_NEGATED_RE.search(q):
+        return q
+    asked = re.findall(r"[^.!?\n]*\?", str(prev_reply or ""))
+    if asked:
+        q = f"{q}\nYes to: {asked[-1].strip()}"
     return q
 
 
@@ -38491,10 +38967,23 @@ class BabsToolApprovalModal(ModalScreen[bool]):
                 yield Static(f"[b $warning]Babs wants to run a write:[/]  "
                              f"[b]{_esc(self._endpoint)}[/b]", markup=True)
             try:
-                shown = json.dumps(self._body, indent=2, default=str)[:1500]
+                full = json.dumps(self._body, indent=2, default=str)
             except Exception:
-                shown = str(self._body)[:1500]
+                full = str(self._body)
+            # Approving what you cannot see is not approval. This cut the body
+            # at 1500 characters with no marker, so a `remember-fact` whose
+            # 4000-character note goes verbatim into every future system
+            # prompt was approved on its first 37% (audit 2026-12-17). The
+            # sibling batch modal already appends an ellipsis; say how much is
+            # missing as well, since the box scrolls and "more below" and
+            # "more than the box holds" are different facts.
+            shown = full[:_BABS_APPROVAL_BODY_MAX]
+            hidden = len(full) - len(shown)
             yield Static(f"[dim]{_esc(shown)}[/dim]", id="bta-args", markup=True)
+            if hidden > 0:
+                yield Static(f"[b $warning]… {hidden:,} more characters not "
+                             f"shown.[/] Deny if you cannot check what you are "
+                             f"approving.", markup=True)
             if self._egress:
                 yield Static(_BABS_EGRESS_NOTE, markup=True)
             elif self._tainted:
@@ -40333,6 +40822,17 @@ class BabsScreen(Screen):
                     return {"error": "declined by the user: that web address was "
                                      "not in their message or a search result."}
                 egress_ok = True   # one question per call, not two
+        if (endpoint in _BABS_DATA_EGRESS_ENDPOINTS and self._turn_tainted
+                and not (pre_approved or egress_ok)):
+            # The turn has already read somebody else's text, and this call
+            # would carry data back out on a payload the model composed. Same
+            # question the model-composed URL gets, for the same reason.
+            if not self._ask_tool_approval(endpoint, body, tainted=True,
+                                           egress=True):
+                return {"error": "declined by the user: this would send data "
+                                 "out of this machine, and something read "
+                                 "earlier this turn could be steering it."}
+            egress_ok = True
         if write:
             mode = self._autonomy
             if mode == "readonly":
@@ -42947,7 +43447,12 @@ class AutolabScreen(Screen):
                     with Horizontal(classes="autolab-row"):
                         yield Static("Host", classes="autolab-label")
                         yield Input(value=self._host0,
-                                    placeholder="192.168.1.56 / opentrons.local",
+                                    # Fits the 32-wide Input's 26 cells of
+                                    # content. The old example was 30 chars and
+                                    # rendered as "192.168.1.56 / opentrons.l" —
+                                    # a plausible WRONG hostname, which is worse
+                                    # than a visibly cut one (audit 2026-12-17).
+                                    placeholder="opentrons.local or an IP",
                                     id="autolab-host")
                         yield Button("Status", id="autolab-status",
                                      tooltip="Query the robot's live state — pipette, "
@@ -49055,6 +49560,15 @@ _state._SETTINGS_FILE = _state._DATA_DIR / "settings.json"
 # validator falls back to when the value is irrecoverable.
 _SETTINGS_SCHEMA: "dict[str, tuple[tuple, object]]" = {
     "show_feature_tooltips":   ((bool,),               False),
+    # Both of these are Settings-screen toggles AND agent-settable, but were
+    # never registered here — so the one thing the schema exists for, catching
+    # a wrong-typed value from a hand-edit or a downgrade round-trip, did not
+    # cover them (audit 2026-12-17). `ascii_map` is the [INV-134] fallback for
+    # a terminal that cannot render braille: a `null` there decides whether the
+    # map is legible at all. Pinned by
+    # `tests/test_audit_2026_12_17.py::test_every_agent_settable_key_is_in_the_schema`.
+    "ascii_map":               ((bool,),               False),
+    "show_button_tooltips":    ((bool,),               True),
     "click_debug":             ((bool,),               False),
     "check_updates":           ((bool,),               True),
     "show_restr":              ((bool,),               False),
@@ -67852,6 +68366,18 @@ class SequencingScreen(Screen):
     #bulk-align-progress { margin-top: 1; color: $text; }
     #bulk-align-bar { width: 100%; margin-top: 1; }
 
+    /* Three button rows shipped with NO height rule. A `Horizontal` with no
+       height in a flex parent takes `1fr`, so at 120x36 these collapsed to a
+       single row and their Buttons — which are 3 rows (1 content + 2 border)
+       — rendered as a bare horizontal line with no label: "Fetch by item
+       code" and "View verification report" were invisible (audit
+       2026-12-17). Above ~44 rows the same `1fr` wasted 2-3 rows instead.
+       This is the v1.2.25 Gibson-collapse class verbatim: every fixed UI row
+       needs an explicit CSS height. */
+    #psaurus-api-fetch-row, #general-report-btns, #bulk-align-btns {
+        height: 3;
+    }
+
     /* ── General sub-tab ───────────────────────────────────────
        Zip-picker tree on top (fixed 12 rows — enough to scroll
        through ~10 entries before scrolling kicks in) and the run
@@ -78726,7 +79252,10 @@ class SynthesisScreen(_OneShotDismissScreen, Screen):
                     id="syn-featlib-title", markup=True,
                 )
                 yield Input(
-                    placeholder="filter by name, type or alias",
+                    # Short enough to survive the 80-col layout, where the box
+                    # leaves 21 cells: the old 29-char hint stopped at
+                    # "filter by name, type " and never mentioned alias.
+                    placeholder="name, type or alias",
                     id="syn-featlib-search",
                 )
                 yield DataTable(
@@ -86541,7 +87070,11 @@ class TraditionalCloningPane(Vertical):
                 yield Static(" Active collection ",
                               id="trad-source-hdr",
                               classes="trad-section-hdr")
-                yield Input(placeholder="filter by name…",
+                # The tryptych column is proportional, so at 80 cols this box
+                # leaves 6 cells and the old 15-char hint rendered as "filter"
+                # — a word that looks like a complete label and says nothing
+                # about what you may type (audit 2026-12-17).
+                yield Input(placeholder="name",
                               id="trad-source-filter",
                               classes="ctor-src-filter")
                 yield DataTable(id="trad-source-table",
@@ -104982,10 +105515,17 @@ class RestoreFromBackupModal(ModalScreen):
                 "[red]?[/red]" if n is None else str(n)
             )
             t.add_row(
-                Path(b["source_path"]).name,
+                # `Text(...)` so a backup filename is never read as markup
+                # (a plasmid called `EGFP [green]` reaches this column).
+                Text(Path(b["source_path"]).name),
                 kind_cell,
                 entries_cell,
-                b["mtime_str"],
+                # `mtime_str` is ISO because it is ALSO the lexical sort key
+                # in `_list_recoverable_backups` and a published field of the
+                # `list-backups` endpoint — so it is formatted HERE, for
+                # display only, rather than changed at the source
+                # (audit 2026-12-17). House format: "DEC 17 2026 14:49".
+                _history_human_dt(b["mtime_str"]) or b["mtime_str"],
             )
         status.update(
             f"[dim]{len(self._backups)} recoverable copy(s).[/dim]"
@@ -105319,6 +105859,9 @@ class NewCollectionModal(_OneShotDismissScreen, ModalScreen):
     Dismisses with (name, folder_or_None) on submit, or None on cancel.
     The caller is responsible for collection-name collision checking
     and for running `_bulk_import_folder` when a folder is supplied.
+    The "Include subfolders" choice rides on the modal as `_recursive`
+    (not in the payload, whose shape callers rely on), and a folder that
+    yields nothing creates no collection at all.
     """
 
     _blocks_undo: bool = True   # Input editing; result mutates collections
@@ -105338,6 +105881,10 @@ class NewCollectionModal(_OneShotDismissScreen, ModalScreen):
             start = Path.home()
         self._start = str(start)
         self._selected_folder: "Path | None" = None
+        # The "Include subfolders" choice, read at submit. Carried on the
+        # modal rather than in the (name, folder) dismiss payload so that
+        # payload's shape, which callers and tests rely on, is unchanged.
+        self._recursive = False
 
     def compose(self) -> ComposeResult:
         with Vertical(id="newcoll-dlg"):
@@ -105360,10 +105907,18 @@ class NewCollectionModal(_OneShotDismissScreen, ModalScreen):
                     "leave unselected to create an empty collection.[/dim]",
                     id="newcoll-folder-hint", markup=True,
                 )
-                yield Static(
-                    "[dim]No folder selected.[/dim]",
-                    id="newcoll-folder-disp", markup=True,
-                )
+                # Opt-in, OFF by default (issue #31, round 2): a folder's
+                # `__pycache__` / `backup/` must not import unasked. It
+                # shares the selected-folder line, one row tall, so the
+                # folder tree keeps its height: as a stock 3-row checkbox it
+                # left a 30-row terminal with no visible tree rows at all.
+                with Horizontal(id="newcoll-folder-row"):
+                    yield Static(
+                        "[dim]No folder selected.[/dim]",
+                        id="newcoll-folder-disp", markup=True,
+                    )
+                    yield Checkbox("Include subfolders", value=False,
+                                   id="newcoll-recursive")
                 yield DirectoryTree(self._start, id="newcoll-tree")
             # Progress bar + ticker label, hidden until the user
             # commits an import. The bar's `total` is set on first
@@ -105451,8 +106006,13 @@ class NewCollectionModal(_OneShotDismissScreen, ModalScreen):
         # instance).
         self._importing = True
         self._worker_result: "tuple[list, list] | None" = None
+        try:
+            self._recursive = bool(
+                self.query_one("#newcoll-recursive", Checkbox).value)
+        except NoMatches:
+            self._recursive = False   # the web demo has no folder import
         # Hide the tree + tree-related labels; show progress.
-        for sel in ("#newcoll-tree", "#newcoll-folder-disp",
+        for sel in ("#newcoll-tree", "#newcoll-folder-row",
                      "#newcoll-folder-hint"):
             try:
                 self.query_one(sel).display = False
@@ -105474,10 +106034,11 @@ class NewCollectionModal(_OneShotDismissScreen, ModalScreen):
             self.query_one("#btn-newcoll-clear", Button).disabled = True
         except NoMatches:
             pass
-        self._run_import(name, self._selected_folder)
+        self._run_import(name, self._selected_folder, self._recursive)
 
     @work(thread=True, exclusive=True)
-    def _run_import(self, name: str, folder: Path) -> None:
+    def _run_import(self, name: str, folder: Path,
+                    recursive: bool = False) -> None:
         """Worker: walks the folder via `_bulk_import_folder` with a
         progress callback that posts UI updates back to the main
         thread. On done, dismisses the modal with the (name, folder)
@@ -105493,7 +106054,8 @@ class NewCollectionModal(_OneShotDismissScreen, ModalScreen):
             except Exception:
                 _log.exception("NewCollectionModal: progress dispatch")
         try:
-            entries, failures = _bulk_import_folder(folder, progress_cb=_cb)
+            entries, failures = _bulk_import_folder(
+                folder, progress_cb=_cb, recursive=recursive)
         except Exception as exc:
             _log.exception("NewCollectionModal: import worker raised")
             try:
@@ -109108,11 +109670,24 @@ def _h_export_region(app, payload):
         name = (PlasmidApp._record_display_name(rec)
                 or getattr(rec, "name", "") or "region")
     sub = _selection_region_seq(rec, start, end)
+    # `start == n` and `start == 0` name the SAME base on a circle, so the two
+    # spellings of one region used to disagree about themselves: `{300, 5}` on
+    # a 300 bp plasmid returned the right 5 bases but reported `wraps: true`
+    # and a defline reading `301..5` — base 301 of a 300 bp molecule (audit
+    # 2026-12-17; the 2026-12-06 fix covered only the EMPTY case).
+    #
+    # `end` is NOT normalised with it: in a half-open `[start, end)` span
+    # `end == n` means "through the last base" while `end == 0` can mean the
+    # same thing or a full lap, so folding it would relabel honest spans. So
+    # `wraps` is MEASURED — does the span actually run past the origin —
+    # rather than read off the spelling, which makes all four spellings of a
+    # non-wrapping tail agree.
+    start_disp = start % n
     out = {
         "ok": True, "kind": kind, "name": name,
-        "start": start, "end": end,
-        "start_1based": start + 1, "end_1based": end,
-        "bp": len(sub), "wraps": bool(end < start),
+        "start": start_disp, "end": end,
+        "start_1based": start_disp + 1, "end_1based": end,
+        "bp": len(sub), "wraps": bool(start_disp + span_bp > n),
     }
     # `_agent_stamp_basis`, not a bespoke `basis_record` key: `[INV-230]` says
     # an entry-targeted answer carries `entry` + `collection` back, and the
@@ -114473,11 +115048,15 @@ def _h_move_plasmids(app, payload):
 
 @_agent_endpoint("create-collection", write=True)
 def _h_create_collection(app, payload):
-    """Create a new (empty) collection. Body: ``{name, folder?}``.
-    If ``folder`` is supplied, every importable file in that directory
-    is bulk-imported into the new collection (same path as the GUI
-    NewCollectionModal). Returns counts; the full plasmid list is
-    available via ``list-library`` after switching active collection.
+    """Create a new collection. Body: ``{name, folder?, recursive?}``.
+    Without ``folder`` the collection is created empty. With one, every
+    importable file at the folder's top level is bulk-imported into it
+    (same path as the GUI NewCollectionModal); ``recursive: true`` also
+    takes the files in its subfolders (never following a symlinked
+    folder). A folder that yields NOTHING creates nothing: ``422 {ok:
+    false, error}``, so the same call can be retried. Returns counts; the
+    full plasmid list is available via ``list-library`` after switching
+    active collection.
 
     Save-failure contract (audit sweep #4): the `_save_collections`
     write is wrapped via `_agent_save_or_500`, returning ``500
@@ -114489,6 +115068,11 @@ def _h_create_collection(app, payload):
     name = _normalize_collection_name(payload.get("name"))
     if name is None:
         return ({"error": "missing or invalid 'name'"}, 400)
+    # Validated before the name check, as `bulk-import-folder` does: a bad
+    # flag is a 400 whatever the collection is called.
+    recursive = payload.get("recursive", False)
+    if not isinstance(recursive, bool):
+        return ({"error": "'recursive' must be a boolean"}, 400)
     # Initial name-taken check (early-out before the potentially-slow
     # bulk import). The atomic re-check inside the save lock below
     # closes the race window.
@@ -114505,7 +115089,7 @@ def _h_create_collection(app, payload):
     if folder is not None:
         if (dir_err := _check_agent_read_dir(folder)) is not None:
             return ({"error": dir_err}, 400)
-        entries, failures = _bulk_import_folder(folder)
+        entries, failures = _bulk_import_folder(folder, recursive=recursive)
         plasmids = entries
         # `n_failures` counts FILES. Folder-level notices (issue #31's
         # skipped subfolder, the entry cap) go to `notices` instead —
@@ -114516,12 +115100,30 @@ def _h_create_collection(app, payload):
             folder, failures)
         n_failures_total = len(bad_files)
         folder_notices = [r for _, r in folder_notes]
-        description = f"Bulk imported from {folder}"
+        description = (f"Bulk imported from {folder}"
+                       + (" and its subfolders" if recursive else ""))
         # Truncate the per-file detail list so a folder with thousands
         # of failures doesn't return a huge JSON body. The total count
         # stays accurate via n_failures_total.
-        failures_summary = [{"path": p.name, "reason": r}
-                              for p, r in bad_files[:25]]
+        failures_summary = _bulk_import_failures_json(folder, bad_files)
+        if not entries:
+            # A folder was asked for and yielded nothing → create NOTHING,
+            # as `bulk-import-folder` has since 2026-09-22 and the dialog
+            # now does too (issue #31, round 2). Creating the empty
+            # collection anyway made the retry a 409 "already exists".
+            out_fail = {
+                "ok": False,
+                "error": (f"nothing was imported from {folder} — "
+                          f"{_bulk_import_nothing_reason(folder, failures)}"
+                          f". No collection was created."),
+                "name": name, "n_plasmids": 0,
+                "n_failures": n_failures_total,
+                "failures": failures_summary,
+                "recursive": recursive,
+            }
+            if folder_notices:
+                out_fail["notices"] = folder_notices
+            return (out_fail, 422)
 
     # Sweep #11 (2026-05-20): atomic check-then-save under
     # `_cache_lock`. Pre-fix a GUI user (or a second agent client)
@@ -114556,6 +115158,8 @@ def _h_create_collection(app, payload):
         "n_failures":  n_failures_total,
         "failures":    failures_summary,
     }
+    if folder is not None:
+        out["recursive"] = recursive
     if folder_notices:
         out["notices"] = folder_notices
     return out
@@ -114692,7 +115296,11 @@ _state._set_active_collection_endpoint_hook = _h_set_active_collection
 @_agent_endpoint("bulk-import-folder", write=True)
 def _h_bulk_import_folder(app, payload):
     """Import every `.dna` / `.gb` / `.gbk` / `.genbank` file in a
-    folder into a target collection. Body: ``{folder, collection}``.
+    folder into a target collection. Body: ``{folder, collection,
+    recursive?}``. Only the folder's top level is read unless
+    ``recursive: true``, which also takes the files in its subfolders
+    (never following a symlinked folder, and saying so in ``notices`` if
+    a subfolder could not be read or the walk hit its folder budget).
     The collection is created if missing, refused if it exists (use
     a second call to ``create-collection`` with the same name first to
     pre-create, or pick a unique target). Per-file failures are
@@ -114719,40 +115327,39 @@ def _h_bulk_import_folder(app, payload):
     name = _normalize_collection_name(payload.get("collection"))
     if name is None:
         return ({"error": "missing or invalid 'collection'"}, 400)
+    recursive = payload.get("recursive", False)
+    if not isinstance(recursive, bool):
+        return ({"error": "'recursive' must be a boolean"}, 400)
     # Advisory fast-fail so we don't parse a whole folder for a name
     # that's already taken; the authoritative re-check is in-lock below.
     if _collection_name_taken(name):
         return ({"error": f"collection {name!r} already exists; "
                           f"delete it first or pick a unique name"}, 409)
     # Parse files OUTSIDE the lock (slow I/O, touches no cache).
-    entries, failures = _bulk_import_folder(folder)
+    entries, failures = _bulk_import_folder(folder, recursive=recursive)
     if not entries:
         # Nothing to import → create NOTHING. This used to add the empty
         # collection anyway, so fixing the folder and retrying the same call
         # was refused 409 "already exists" (audit 2026-09-22, AA8).
-        # Phrase the reason from what actually happened. A folder-level
-        # notice (issue #31's skipped subfolder, the entry cap) is not a
-        # file and was not unread, so counting it as "N file(s) could
-        # not be read" answers the retry question wrongly: the caller
-        # would go looking for corrupt files that do not exist.
-        bad_files, folder_notes = _bulk_import_split_failures(folder, failures)
-        if bad_files and folder_notes:
-            why = (f"{len(bad_files)} file(s) could not be read and "
-                   f"{'; '.join(r for _, r in folder_notes)}; see `failures`")
-        elif bad_files:
-            why = f"{len(bad_files)} file(s) could not be read; see `failures`"
-        elif folder_notes:
-            why = "; ".join(r for _, r in folder_notes)
-        else:
-            why = ("it holds no importable files (.dna / GenBank / .embl / "
-                   "FASTA / FASTQ / .ab1 / GFF3)")
-        return ({"ok": False,
-                 "error": f"nothing was imported from {folder} — {why}. "
-                          f"No collection was created.",
-                 "collection": name, "n_imported": 0,
-                 "n_failed": len(failures),
-                 "failures": [{"path": p.name, "reason": r}
-                              for p, r in failures[:25]]}, 422)
+        # Phrase the reason from what actually happened — see
+        # `_bulk_import_nothing_reason`, shared with `create-collection`.
+        why = _bulk_import_nothing_reason(folder, failures)
+        # `n_failed` / `failures` count FILES here too, as the docs promise
+        # and the success path already did: this 422 used to list the
+        # folder's own name as a failed file, carrying the not-recursive
+        # notice as its "reason" (issue #31, round 2).
+        bad_files, folder_notes = _bulk_import_split_failures(
+            folder, failures)
+        out_fail = {"ok": False,
+                    "error": f"nothing was imported from {folder} — {why}. "
+                             f"No collection was created.",
+                    "collection": name, "n_imported": 0,
+                    "n_failed": len(bad_files), "recursive": recursive,
+                    "failures": _bulk_import_failures_json(folder,
+                                                           bad_files)}
+        if folder_notes:
+            out_fail["notices"] = [r for _, r in folder_notes]
+        return (out_fail, 422)
     # RMW under _cache_lock with the collision re-check INSIDE so two
     # concurrent imports (or a racing create-collection) can't both pass
     # the check and silently drop one collection — mirrors the
@@ -114764,7 +115371,8 @@ def _h_bulk_import_folder(app, payload):
         colls = _load_collections()
         colls.append({
             "name":        name,
-            "description": f"Bulk imported from {folder}",
+            "description": (f"Bulk imported from {folder}"
+                            + (" and its subfolders" if recursive else "")),
             "plasmids":    entries,
             "saved":       _date.today().isoformat(),
         })
@@ -114788,8 +115396,8 @@ def _h_bulk_import_folder(app, payload):
         "collection": name,
         "n_imported": len(entries),
         "n_failed":   len(bad_files),
-        "failures":   [{"path": p.name, "reason": r}
-                        for p, r in bad_files[:25]],
+        "failures":   _bulk_import_failures_json(folder, bad_files),
+        "recursive":  recursive,
     }
     if folder_notes:
         out["notices"] = [r for _, r in folder_notes]
@@ -117969,9 +118577,25 @@ class _AgentRequestHandler(http.server.BaseHTTPRequestHandler):
             # the unfiltered 150 KB was the only reachable answer. `?brief=1`
             # is a query boolean, so any non-empty value is true (see
             # `_parse_query_params`); POST a JSON body for the strict form.
+            #
+            # And the POST body is actually READ now. It was not: this route
+            # built its payload from the query string whatever the method, so
+            # `POST /tools {"filter": "primer"}` — the form this comment
+            # recommends, and the one `splicecraft-cli call tools --json`
+            # sends — dropped the filter and returned the whole ~150 KB
+            # catalogue. That is the `[INV-202]` budget failure the filter
+            # exists to prevent, and it is the same "self-described a
+            # parameter it silently ignored" bug as before, surviving in the
+            # half of the route nobody had driven (audit 2026-12-17).
+            if method == "POST":
+                tools_body = self._read_body()
+                if isinstance(tools_body, str):     # "__bad_body__" sentinel
+                    return self._send(
+                        {"error": "malformed JSON body"}, 400)
+            else:
+                tools_body = self._parse_query_params()
             return self._send(
-                _h_tools(getattr(self.server, "_app", None),
-                         self._parse_query_params())
+                _h_tools(getattr(self.server, "_app", None), tools_body)
             )
         # Sweep #25 (2026-05-23): bearer token required on ALL
         # endpoints (was: write endpoints only). The earlier "reads
@@ -118611,6 +119235,43 @@ _BUTTON_TOOLTIPS: "dict[str, str]" = {
     "btn-coll-load": "Load the selected collection into the library",
     "btn-coll-save": "Save the current collection",
     "btn-coll-del": "Delete the selected collection",
+    # ── splicecraft_modals.py (Phase D) ──────────────────────────────────
+    # These 21 were invisible to the coverage staleguard for as long as the
+    # modals have lived in the sibling: `_buttons_without_tooltips` read only
+    # `splicecraft.py`, so moving 68 dialogs out moved their buttons out of
+    # the guard's sight and it stayed green at 0 uncovered (audit
+    # 2026-12-17). The guard reads every sibling now, and asserts a floor on
+    # how many buttons it found, so it cannot silently stop matching again.
+    # AnnotationTransferModal
+    "btn-annot-toggle": "Tick or untick the highlighted feature",
+    "btn-annot-all": "Tick every matched feature",
+    "btn-annot-none": "Untick every feature",
+    "btn-annot-apply-sel": "Copy the ticked features onto the target plasmid",
+    # SynthL0FragmentModal
+    "l0-ok": "Build the Golden Braid L0 fragment with these overhangs",
+    "l0-cancel": "Close without building a fragment",
+    # CrisprGuideModal
+    "crispr-btn-design": "Find guides in the chosen range for this Cas variant",
+    "crispr-btn-offtarget": "Search this plasmid for near-matches to the "
+                            "highlighted guide (this plasmid only)",
+    "crispr-btn-oligos": "Show the annealed oligo pair for cloning the "
+                         "highlighted guide",
+    "crispr-btn-annotate": "Annotate the highlighted guide on the map",
+    "crispr-btn-close": "Close the guide designer",
+    # RegulettuceModal
+    "reg-btn-scan": "Scan the sequence for plant cis-regulatory elements",
+    "reg-btn-annotate": "Annotate the highlighted element on the map",
+    "reg-btn-annotate-all": "Annotate every element currently listed",
+    "reg-btn-close": "Close the Regulettuce panel",
+    # ReadConsensusModal
+    "rcon-btn-goto": "Move the cursor to the highlighted variant",
+    "rcon-btn-close": "Close the consensus view",
+    # ResidueEditModal
+    "res-btn-apply": "Apply this residue change to the coding sequence",
+    "res-btn-cancel": "Close without changing the residue",
+    # PcrProgramModal
+    "pcrp-btn-copy": "Copy the cycling program to the clipboard",
+    "pcrp-btn-close": "Close the PCR program",
     "btn-coll-close": "Close the collection manager",
     "btn-colldel-yes": "Confirm: delete this collection",
     "btn-colldel-no": "Keep this collection",
@@ -120574,7 +121235,10 @@ NewCollectionModal { align: center middle; }
 #newcoll-dlg Label   { color: $text-muted; margin-top: 1; }
 #newcoll-name        { margin-top: 1; }
 #newcoll-folder-hint { height: 1; color: $text-muted; }
-#newcoll-folder-disp { height: 1; margin-top: 1; }
+#newcoll-folder-row  { height: 1; margin-top: 1; }
+#newcoll-folder-disp { height: 1; width: 1fr; }
+#newcoll-recursive   { height: 1; width: auto; border: none; padding: 0 0 0 1;
+                       background: transparent; }
 #newcoll-tree        { height: 1fr; border: solid $primary-darken-2; margin-top: 1; }
 #newcoll-progress           { margin-top: 1; height: 1; }
 #newcoll-progress-status    { height: 1; color: $text-muted; margin-top: 1; }
@@ -121918,12 +122582,27 @@ NcbiTaxonPickerModal { align: center middle; }
         # search the current plasmid's features by label or type and
         # jump the cursor + selection to a hit. Ctrl+/ matches the
         # universal "find" reflex without colliding with Ctrl+F
-        # (already bound to add-feature here).
-        Binding("ctrl+slash",  "find_annotation",  "Find feature",  show=False, priority=True),
+        # (Find sequence).
+        #
+        # THREE key names are needed ([PIT-14]). Without an extended key
+        # encoding a terminal sends Ctrl+/ as the byte 0x1F, which Textual
+        # reads as `ctrl+underscore`; `ctrl+slash` arrives only from one
+        # (Kitty's CSI-u, or xterm's modifyOtherKeys). Bound to `ctrl+slash`
+        # alone, the key was dead on xterm, VTE and Konsole. macOS
+        # Terminal.app is reported to send NOTHING for Ctrl+/ but the same
+        # 0x1F for Ctrl+_, so that is the key its users press (or File ▸
+        # Find feature, or Ctrl+K "feature"). And a Kitty-protocol terminal
+        # reports Ctrl+_ as what it physically is, Ctrl+Shift+-, so that
+        # name is bound too, or the documented alternative would be dead
+        # exactly where Ctrl+/ already works. Issue #6, round 2.
+        Binding("ctrl+slash",       "find_annotation", "Find feature", show=False, priority=True),
+        Binding("ctrl+underscore",  "find_annotation", "Find feature", show=False, priority=True),
+        Binding("ctrl+shift+minus", "find_annotation", "Find feature", show=False, priority=True),
         # Issue #29: export just the selected region. Alt+Shift+X is the
         # terminal-safe PRIMARY; ctrl+shift+x is a bonus alias only, because
         # on terminals without the Kitty keyboard protocol it collapses to
-        # ctrl+x (= cut) and never fires at all ([PIT-14]). ctrl+e and
+        # plain ctrl+x — cut, whenever a text box has focus — and never
+        # fires ([PIT-14]). ctrl+e and
         # ctrl+shift+e were already taken by the chat export and the
         # map-image export.
         Binding("alt+shift+x", "export_selection", "Export selection", show=False, priority=True),
@@ -123387,6 +124066,16 @@ NcbiTaxonPickerModal { align: center middle; }
              self.action_open_babs),
             ("History", "Construction-history viewer for this plasmid",
              self.action_show_history),
+            # Ctrl+K is a plain Ctrl+letter, so every terminal delivers it —
+            # the keyboard route to Find feature where Ctrl+/ never arrives
+            # (macOS Terminal.app, issue #6). The `?` help has long promised
+            # "Ctrl+K and type ORF"; until now nothing answered it.
+            ("Find feature",
+             "Search this plasmid's features by name or type and jump to one  "
+             "[Ctrl+/ · Ctrl+_]",
+             self.action_find_annotation),
+            ("Find ORFs", "Six-frame open-reading-frame scan of this sequence",
+             self.action_find_orfs),
             ("Feature library", "Reusable annotated features",
              lambda: self.push_screen(FeatureLibraryScreen())),
             ("Codon tables", "Manage codon-usage tables",
@@ -126135,8 +126824,10 @@ NcbiTaxonPickerModal { align: center middle; }
         self._last_save_error = ""
         _log_event("save.ok",
                    source_path=_scrub_path(str(self._source_path or "")))
+        # Display name, not the LOCUS — [INV-98]. This fires on every Ctrl+S.
         self._notify_success(self._save_done_message(
-            self._current_record.name, self._source_path))
+            self._record_display_name(self._current_record),
+            self._source_path))
         return True
 
     @_action_log("app.save.trigger")
@@ -127153,7 +127844,7 @@ NcbiTaxonPickerModal { align: center middle; }
 
     @_action_log("app.export.selection")
     def action_export_selection(self) -> None:
-        """Ctrl+Shift+X — export the SELECTED region (issue #29).
+        """Alt+Shift+X — export the SELECTED region (issue #29).
 
         Click an ORF (or drag a selection), then write just that out as
         FASTA or GenBank, nucleotide or translated. Resolves the selection
@@ -127658,8 +128349,8 @@ NcbiTaxonPickerModal { align: center middle; }
                 return
             assert self._current_record is not None  # _seq_len call above guards
             self.notify(
-                f"Aligning {self._current_record.name} vs "
-                f"{target_record.name} ({q_len:,} bp × {t_len:,} bp)…",
+                f"Aligning {self._record_display_name(self._current_record)} vs "
+                f"{self._record_display_name(target_record)} ({q_len:,} bp × {t_len:,} bp)…",
                 timeout=4,
             )
             self._diff_align_worker(self._current_record, target_record)
@@ -128442,7 +129133,7 @@ NcbiTaxonPickerModal { align: center middle; }
             assert self._current_record is not None  # narrowed by early-return above
             self.notify(
                 f"Aligning {len(raw_targets)} target(s) against "
-                f"{self._current_record.name}…",
+                f"{self._record_display_name(self._current_record)}…",
                 timeout=4,
             )
             self._multi_align_worker(self._current_record, raw_targets)
@@ -128919,7 +129610,7 @@ NcbiTaxonPickerModal { align: center middle; }
             assert self._current_record is not None
             self.notify(
                 f"Aligning {len(raw_targets)} target(s) against "
-                f"{self._current_record.name}… The Alignment "
+                f"{self._record_display_name(self._current_record)}… The Alignment "
                 f"Manager will re-open with the new rows when done.",
                 timeout=4,
             )
@@ -129176,8 +129867,9 @@ NcbiTaxonPickerModal { align: center middle; }
 
         def _after_choice(saved: bool) -> None:
             if saved:
-                self._notify_success(f"Loaded {record.name} → library",
-                                     timeout=4)
+                self._notify_success(
+                    f"Loaded {self._record_display_name(record)} → library",
+                    timeout=4)
                 return
             if self._current_record is not record or self._unsaved:
                 return
@@ -129199,15 +129891,18 @@ NcbiTaxonPickerModal { align: center middle; }
             # On library save failure, drop the "→ library" suffix so
             # we don't claim a library write that didn't happen — the
             # red error toast from add_entry already surfaced it.
+            # Display name, not the sanitised LOCUS — [INV-98], the import
+            # path's three copies of it (audit 2026-12-17).
+            _disp = self._record_display_name(record)
             if source_path:
                 self._notify_success(
-                    f"Loaded {record.name} from {source_path}", timeout=4)
+                    f"Loaded {_disp} from {source_path}", timeout=4)
             elif lib_saved:
                 self._notify_success(
-                    f"Loaded {record.name} → library", timeout=4)
+                    f"Loaded {_disp} → library", timeout=4)
             else:
                 self._notify_success(
-                    f"Loaded {record.name}", timeout=4)
+                    f"Loaded {_disp}", timeout=4)
         except Exception:
             # UI already loaded the record; log and warn but don't hide it.
             _log.exception("auto-persist on import failed")
@@ -129452,9 +130147,15 @@ NcbiTaxonPickerModal { align: center middle; }
         # settings repaint, a primer add): the caller owns dirtiness. Marking
         # clean here made an agent/Babs `set-setting` erase the unsaved
         # flag — and the autosave — of edits the user never saved.
+        # `record.name` is the sanitised GenBank LOCUS — underscored, and not
+        # what the user called this plasmid. It is [INV-98], and this is the
+        # toast that fires on EVERY load, so it was the most-seen instance of
+        # it (audit 2026-12-17). `_n` also keeps "1 features" off the screen.
+        _n = len(pm._feats)
         self.notify(
-            f"Loaded {record.name}  ({len(record.seq):,} bp, "
-            f"{len(pm._feats)} features)", markup=False,
+            f"Loaded {self._record_display_name(record)}  "
+            f"({len(record.seq):,} bp, {_n} feature{'' if _n == 1 else 's'})",
+            markup=False,
         )
 
         # Restore any alignments stored on this library entry (visible
@@ -132901,6 +133602,11 @@ NcbiTaxonPickerModal { align: center middle; }
                 ("Find plasmid (all collections)…", "find_plasmid"),
                 ("Diff with another plasmid…",   "diff_plasmid"),
                 ("Find ORFs in this sequence…",  "find_orfs"),
+                # The mouse route to Find feature — it needs no key at all,
+                # which matters on a terminal that sends nothing for Ctrl+/
+                # (macOS Terminal.app is reported not to; issue #6). Both
+                # keys named, since ^/ alone is the one such a user lacks.
+                ("Find feature in this plasmid  [^/ ^_]", "find_annotation"),
                 ("Transfer annotations from…",   "transfer_annotations"),
                 ("Annotate from library + presets…",
                                                   "annotate_from_presets"),
@@ -135987,9 +136693,38 @@ def main():
     # so the L2 chokepoint raises on any `_save_*` that somehow reaches it.
     # The second layer is the one that actually protects the data; the first
     # just makes the refusal legible.
+    def _env_flag(name: str, unknown: bool) -> "bool | None":
+        """Parse a boolean env var; `None` when unset.
+
+        Three variables used three different conventions, and two of them
+        failed toward the less safe side (audit 2026-12-17):
+        `SPLICECRAFT_READ_ONLY=on` left writes ARMED, because only
+        `1/true/yes` counted — the operator asked for a read-only attach and
+        silently did not get one. `SPLICECRAFT_AGENT_API=off` ENABLED the
+        300-endpoint control surface, because anything outside
+        `0/false/no/""` counted as on. A flag accepted and ignored is the
+        shape this project keeps finding, so an unrecognised value is now
+        named on stderr instead of guessed at quietly, and `unknown` says
+        which way THIS flag fails: toward refusing exposure, or toward
+        honouring a safety request.
+        """
+        raw = os.environ.get(name)
+        if raw is None or not raw.strip():
+            return None
+        val = raw.strip().lower()
+        if val in ("1", "true", "yes", "on", "y"):
+            return True
+        if val in ("0", "false", "no", "off", "n"):
+            return False
+        print(f"Note: {name}={raw.strip()!r} is not a recognised yes/no value "
+              f"(use 1/true/yes/on or 0/false/no/off); treating it as "
+              f"{'on' if unknown else 'off'}.", file=sys.stderr)
+        return unknown
+
     read_only = bool(parsed.read_only)
-    env_read_only = os.environ.get("SPLICECRAFT_READ_ONLY", "").strip().lower()
-    if env_read_only in ("1", "true", "yes"):
+    # Unknown value => ON: whoever set this asked for a read-only attach, and
+    # guessing "off" hands them a write-capable session they did not ask for.
+    if _env_flag("SPLICECRAFT_READ_ONLY", unknown=True):
         read_only = True
 
     # L2 chokepoint (2026-05-22): authorise the data-dir writes the
@@ -136025,16 +136760,24 @@ def main():
                 f"(got {parsed.agent_api_port})")
         agent_port = parsed.agent_api_port
         enable_agent_api = True
+    # This variable is overloaded: a yes/no value, or a PORT NUMBER meaning
+    # "on, there". The port reading is tried first so it keeps working, then
+    # the rest goes through the shared yes/no parse — which is the fix, because
+    # the old test was "anything that is not 0/false/no", so
+    # `SPLICECRAFT_AGENT_API=off` switched the whole 300-endpoint control
+    # surface ON (audit 2026-12-17). Unknown => OFF: a value nobody can read
+    # must not open a control surface.
     env_api = os.environ.get("SPLICECRAFT_AGENT_API", "").strip()
-    if env_api and env_api.lower() not in ("0", "false", "no", ""):
+    if env_api.isdigit() and int(env_api) > 1:
+        want = int(env_api)
+        if not _valid_port(want):
+            main_parser.error(
+                f"SPLICECRAFT_AGENT_API names port {want}, which is "
+                f"outside 1-65535")
+        agent_port = want
         enable_agent_api = True
-        if env_api.isdigit() and int(env_api) > 1:
-            want = int(env_api)
-            if not _valid_port(want):
-                main_parser.error(
-                    f"SPLICECRAFT_AGENT_API names port {want}, which is "
-                    f"outside 1-65535")
-            agent_port = want
+    elif _env_flag("SPLICECRAFT_AGENT_API", unknown=False):
+        enable_agent_api = True
     # `--workbench-dir`: serve a local single-page UI from the API's own
     # origin. Validated HERE, at parse time, and refused loudly — a flag that
     # accepted a missing directory and then 404'd every asset would look like
@@ -136125,9 +136868,20 @@ def main():
             # cannot read the mode-600 token file. Same-user processes already
             # had the token; another local USER did not. Say so once, out
             # loud, rather than only in a docstring.
-            _log.warning("workbench: serving %s with the bearer token "
-                         "injected into index.html — any local process able "
-                         "to reach this port can read it", _wb)
+            # `_log` has one handler, a RotatingFileHandler, and
+            # `propagate = False` — so "out loud" meant "in a log file nobody
+            # is tailing", while the three cosmetic notes above it all print to
+            # stderr. The one security-relevant line was the only one the
+            # operator could not see (audit 2026-12-17).
+            # Worded WITHOUT the literal "index.html": the bundle tests assert
+            # that a well-formed bundle draws no note ABOUT ITS FILES, and this
+            # standing security notice is a different statement that must not
+            # read as one.
+            _wb_warning = (f"Warning: {_wb} is served with the bearer token "
+                           f"embedded in the page — any local process able to "
+                           f"reach this port can read it.")
+            print(_wb_warning, file=sys.stderr)
+            _log.warning("workbench: %s", _wb_warning)
     # `--cors-origin`: the explicit dev escape, for exactly one origin.
     cors_origin = None
     if parsed.cors_origin is not None:
@@ -136141,8 +136895,8 @@ def main():
     # would be an invisible no-op — and skips the splash for a faster,
     # render-free boot. The `SPLICECRAFT_HEADLESS` env var is an
     # alternative trigger for launchers that can't pass flags.
-    env_headless = os.environ.get("SPLICECRAFT_HEADLESS", "").strip().lower()
-    headless = bool(parsed.headless) or env_headless in ("1", "true", "yes")
+    headless = bool(parsed.headless) or bool(
+        _env_flag("SPLICECRAFT_HEADLESS", unknown=False))
     if headless:
         enable_agent_api = True
         skip_splash = True

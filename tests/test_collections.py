@@ -1273,6 +1273,431 @@ class TestBulkImportNoticeReachesTheToast:
         assert "file(s) failed to import" not in joined, toasts
 
 
+class TestBulkImportSubfoldersOnRequest:
+    """Issue #31, round 2 (funnirudh, 2026-12-17): the notice said exactly
+    which subfolders held records and how many, and nothing would import
+    them. `recursive=True` is the explicit opt-in. It stays OFF by default,
+    so a `__pycache__` / `.git` / `backup/` still imports nothing unasked,
+    and it walks the way the notice's probe does (`followlinks=False`, the
+    same directory budget), so it imports what the notice counted."""
+
+    @staticmethod
+    def _tree(root):
+        # The reporter's layout: nothing at the top, five records in sub1/
+        # and five more two levels down in sub2/deeper/.
+        for d in ("sub1", "sub2/deeper"):
+            (root / d).mkdir(parents=True)
+        for i in range(5):
+            (root / "sub1" / f"a{i}.gb").write_text(_MIN_GB)
+            (root / "sub2" / "deeper" / f"b{i}.gb").write_text(_MIN_GB)
+
+    def test_default_is_still_the_top_level_only(self, tmp_path):
+        self._tree(tmp_path)
+        entries, failures = sc._bulk_import_folder(tmp_path)
+        assert entries == []
+        (path, reason), = failures
+        assert path == tmp_path
+        assert "10 importable file(s) in 2 subfolder(s)" in reason
+        # The notice now names the switch that would import them.
+        assert "Include subfolders" in reason
+
+    def test_recursive_imports_what_the_notice_counted(self, tmp_path):
+        self._tree(tmp_path)
+        entries, failures = sc._bulk_import_folder(tmp_path, recursive=True)
+        assert len(entries) == 10
+        assert failures == []
+        # Every file holds the same record: ids must still be unique.
+        assert len({e["id"] for e in entries}) == 10
+
+    def test_recursive_never_follows_a_symlinked_subfolder(self, tmp_path):
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "elsewhere.gb").write_text(_MIN_GB)
+        folder = tmp_path / "import"
+        folder.mkdir()
+        (folder / "top.gb").write_text(_MIN_GB)
+        try:
+            (folder / "link").symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks not supported on this platform")
+        entries, _ = sc._bulk_import_folder(folder, recursive=True)
+        assert len(entries) == 1, "walked out of the chosen folder"
+
+    def test_recursive_refuses_a_symlinked_file_and_says_so(self, tmp_path):
+        real = tmp_path / "real.gb"
+        real.write_text(_MIN_GB)
+        folder = tmp_path / "import"
+        (folder / "sub").mkdir(parents=True)
+        (folder / "sub" / "ok.gb").write_text(_MIN_GB)
+        try:
+            (folder / "sub" / "linked.gb").symlink_to(real)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks not supported on this platform")
+        entries, failures = sc._bulk_import_folder(folder, recursive=True)
+        assert len(entries) == 1
+        assert "linked.gb" in " ".join(r for _, r in failures)
+
+    def test_recursive_says_when_the_directory_budget_ran_out(
+            self, tmp_path, monkeypatch):
+        monkeypatch.setattr(sc, "_BULK_IMPORT_SUBDIR_PEEK_DIRS", 2)
+        for i in range(4):
+            (tmp_path / f"d{i}").mkdir()
+            (tmp_path / f"d{i}" / "x.gb").write_text(_MIN_GB)
+        entries, failures = sc._bulk_import_folder(tmp_path, recursive=True)
+        assert 0 < len(entries) < 4
+        notes = " ".join(r for p, r in failures if p == tmp_path)
+        assert "may not have been imported" in notes, failures
+
+    def test_recursive_says_when_the_file_cap_was_hit(
+            self, tmp_path, monkeypatch):
+        monkeypatch.setattr(sc, "_BULK_IMPORT_MAX_FILES", 3)
+        (tmp_path / "s").mkdir()
+        for i in range(5):
+            (tmp_path / "s" / f"x{i}.gb").write_text(_MIN_GB)
+        entries, failures = sc._bulk_import_folder(tmp_path, recursive=True)
+        assert len(entries) == 3
+        notes = " ".join(r for p, r in failures if p == tmp_path)
+        assert "only the first 3" in notes, failures
+
+    def test_recursive_reports_an_unreadable_subfolder(self, tmp_path):
+        import os
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            pytest.skip("root reads a chmod-000 folder anyway")
+        (tmp_path / "top.gb").write_text(_MIN_GB)
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        (locked / "hidden.gb").write_text(_MIN_GB)
+        locked.chmod(0)
+        try:
+            entries, failures = sc._bulk_import_folder(
+                tmp_path, recursive=True)
+        finally:
+            locked.chmod(0o755)
+        assert len(entries) == 1
+        notes = " ".join(r for p, r in failures if p == tmp_path)
+        assert "could not be read" in notes and "locked" in notes, failures
+
+
+class TestNewCollectionDialogNothingImported:
+    """The dialog committed the collection on EVERY path, so a folder that
+    imported nothing left an empty collection behind, and trying again
+    with the same name was refused as "already exists". The agent's
+    `bulk-import-folder` stopped doing this on 2026-09-22; the dialog kept
+    it (issue #31, round 2)."""
+
+    async def _create(self, app, pilot, folder, name, recursive=None):
+        from textual.widgets import Checkbox
+        lib = app.query_one("#library", sc.LibraryPanel)
+        before = len(app._notifications)
+        lib.query_one("#btn-coll-add").action_press()
+        await pilot.pause(0.2)
+        modal = app.screen
+        assert isinstance(modal, sc.NewCollectionModal)
+        modal.query_one("#newcoll-name").value = name
+        modal._selected_folder = folder
+        if recursive is not None:
+            modal.query_one("#newcoll-recursive", Checkbox).value = recursive
+        modal.query_one("#btn-newcoll-ok").action_press()
+        for _ in range(60):
+            await pilot.pause(0.1)
+            if len(app._notifications) > before:
+                break
+        return [n.message for n in list(app._notifications)[before:]]
+
+    async def _app(self):
+        sc._save_collections([])
+        sc._set_active_collection_name(None)
+        return sc.PlasmidApp()
+
+    @staticmethod
+    def _names():
+        return [c["name"] for c in sc._load_collections()]
+
+    async def test_nothing_imported_creates_nothing(self, tmp_path):
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "sub" / "p.gb").write_text(_MIN_GB)
+        app = await self._app()
+        async with app.run_test(size=(160, 48)) as pilot:
+            await pilot.pause()
+            lib = app.query_one("#library", sc.LibraryPanel)
+            lib._view_mode = "collections"
+            lib._apply_view_mode()
+            toasts = await self._create(app, pilot, tmp_path, "Retry Me")
+            assert "Retry Me" not in self._names(), toasts
+            joined = " ".join(toasts).lower()
+            assert "no collection was created" in joined, toasts
+            app.exit()
+
+    async def test_the_same_name_can_be_retried(self, tmp_path):
+        """The reporter's exact path: nothing imports, then the same name
+        again with subfolders included."""
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "sub" / "p.gb").write_text(_MIN_GB)
+        app = await self._app()
+        async with app.run_test(size=(160, 48)) as pilot:
+            await pilot.pause()
+            lib = app.query_one("#library", sc.LibraryPanel)
+            lib._view_mode = "collections"
+            lib._apply_view_mode()
+            await self._create(app, pilot, tmp_path, "Retry Me")
+            toasts = await self._create(app, pilot, tmp_path, "Retry Me",
+                                        recursive=True)
+            assert not any("already exists" in t for t in toasts), toasts
+            (coll,) = [c for c in sc._load_collections()
+                       if c["name"] == "Retry Me"]
+            assert len(coll["plasmids"]) == 1
+            app.exit()
+
+    async def test_an_empty_collection_without_a_folder_still_works(self):
+        app = await self._app()
+        async with app.run_test(size=(160, 48)) as pilot:
+            await pilot.pause()
+            lib = app.query_one("#library", sc.LibraryPanel)
+            lib._view_mode = "collections"
+            lib._apply_view_mode()
+            lib.query_one("#btn-coll-add").action_press()
+            await pilot.pause(0.2)
+            modal = app.screen
+            modal.query_one("#newcoll-name").value = "Deliberately Empty"
+            modal.query_one("#btn-newcoll-ok").action_press()
+            await pilot.pause(0.3)
+            assert "Deliberately Empty" in self._names()
+            app.exit()
+
+    async def test_include_subfolders_is_off_by_default(self):
+        from textual.widgets import Checkbox
+        app = await self._app()
+        async with app.run_test(size=(160, 48)) as pilot:
+            await pilot.pause()
+            lib = app.query_one("#library", sc.LibraryPanel)
+            lib._view_mode = "collections"
+            lib._apply_view_mode()
+            lib.query_one("#btn-coll-add").action_press()
+            await pilot.pause(0.2)
+            box = app.screen.query_one("#newcoll-recursive", Checkbox)
+            assert box.value is False
+            app.exit()
+
+    async def test_the_folder_tree_keeps_its_rows_on_a_small_terminal(self):
+        """As a stock 3-row checkbox it left a 30-row terminal with a folder
+        tree of border only. One row, on the selected-folder line, costs
+        the tree nothing."""
+        from textual.widgets import Checkbox, DirectoryTree
+        app = await self._app()
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            lib = app.query_one("#library", sc.LibraryPanel)
+            lib._view_mode = "collections"
+            lib._apply_view_mode()
+            lib.query_one("#btn-coll-add").action_press()
+            await pilot.pause(0.3)
+            modal = app.screen
+            box = modal.query_one("#newcoll-recursive", Checkbox)
+            tree = modal.query_one("#newcoll-tree", DirectoryTree)
+            assert box.region.height == 1, box.region
+            assert tree.region.height >= 4, tree.region
+            app.exit()
+
+    async def test_include_subfolders_imports_the_nested_records(
+            self, tmp_path):
+        TestBulkImportSubfoldersOnRequest._tree(tmp_path)
+        app = await self._app()
+        async with app.run_test(size=(160, 48)) as pilot:
+            await pilot.pause()
+            lib = app.query_one("#library", sc.LibraryPanel)
+            lib._view_mode = "collections"
+            lib._apply_view_mode()
+            toasts = await self._create(app, pilot, tmp_path, "Nested",
+                                        recursive=True)
+            (coll,) = [c for c in sc._load_collections()
+                       if c["name"] == "Nested"]
+            assert len(coll["plasmids"]) == 10, toasts
+            app.exit()
+
+
+class TestBulkImportRound2Hardening:
+    """Found by an independent review of the round-2 change and each
+    reproduced before it was fixed (`[INV-242]`). The headline: the
+    not-recursive notice told users to tick Include subfolders, and in
+    several ordinary folders the recursive import could not take what the
+    notice had counted."""
+
+    def test_the_probe_budget_bounds_leaf_folders_too(
+            self, tmp_path, monkeypatch):
+        # Its stop fired only when the CURRENT folder had children, so 10
+        # leaf folders were all listed and counted against a budget of 3.
+        monkeypatch.setattr(sc, "_BULK_IMPORT_SUBDIR_PEEK_DIRS", 3)
+        for i in range(10):
+            leaf = tmp_path / "data" / f"leaf{i:02d}"
+            leaf.mkdir(parents=True)
+            (leaf / "x.gb").write_text(_MIN_GB)
+        _, failures = sc._bulk_import_folder(tmp_path)
+        (reason,) = [r for p, r in failures if p == tmp_path]
+        assert "Stopped checking" in reason, reason
+        assert int(reason.split(" importable file")[0]) <= 3, reason
+
+    def test_notice_and_recursive_import_count_the_same_files(
+            self, tmp_path, monkeypatch):
+        # A `.git` of objects, sorted first, used up the recursive file cap
+        # (it counted EVERY file): the notice said 3, recursion took 0.
+        monkeypatch.setattr(sc, "_BULK_IMPORT_MAX_FILES", 5)
+        objects = tmp_path / ".git" / "objects"
+        objects.mkdir(parents=True)
+        for i in range(20):
+            (objects / f"o{i:02d}").write_text("x")
+        (tmp_path / ".git" / "stray.gb").write_text(_MIN_GB)  # hidden: skipped
+        (tmp_path / "plasmids").mkdir()
+        for i in range(3):
+            (tmp_path / "plasmids" / f"p{i}.gb").write_text(_MIN_GB)
+        _, failures = sc._bulk_import_folder(tmp_path)
+        (reason,) = [r for p, r in failures if p == tmp_path]
+        assert reason.startswith("3 importable file(s)"), reason
+        entries, failures = sc._bulk_import_folder(tmp_path, recursive=True)
+        assert len(entries) == 3, failures
+        assert failures == []
+
+    def test_appledouble_forks_and_macosx_folders_are_skipped(self, tmp_path):
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "sub" / "real.gb").write_text(_MIN_GB)
+        (tmp_path / "sub" / "._real.gb").write_bytes(b"\x00\x05\x16\x07fork")
+        mac = tmp_path / "__MACOSX" / "sub"
+        mac.mkdir(parents=True)
+        (mac / "._real.gb").write_bytes(b"\x00\x05\x16\x07fork")
+        entries, failures = sc._bulk_import_folder(tmp_path, recursive=True)
+        assert len(entries) == 1
+        assert failures == []
+
+    def test_a_symlinked_subfolder_is_named_not_silently_skipped(
+            self, tmp_path):
+        store = tmp_path / "store"
+        store.mkdir()
+        for i in range(2):
+            (store / f"r{i}.gb").write_text(_MIN_GB)
+        projects = tmp_path / "projects"
+        projects.mkdir()
+        try:
+            (projects / "current").symlink_to(store, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks not supported on this platform")
+        for recursive in (False, True):
+            entries, failures = sc._bulk_import_folder(
+                projects, recursive=recursive)
+            assert entries == []
+            notes = " ".join(r for p, r in failures if p == projects)
+            assert "symlinked folder" in notes, (recursive, failures)
+            assert "current" in notes, (recursive, failures)
+            # ...so "nothing imported" no longer reads as "nothing there".
+            assert "no importable files" not in sc._bulk_import_nothing_reason(
+                projects, failures)
+
+    def test_nested_entries_say_which_subfolder_they_came_from(self, tmp_path):
+        for d in ("a", "b"):
+            (tmp_path / d).mkdir()
+            (tmp_path / d / "dup.gb").write_text(_MIN_GB)
+        entries, _ = sc._bulk_import_folder(tmp_path, recursive=True)
+        assert sorted(e["source"] for e in entries) == [
+            "file:a/dup.gb", "file:b/dup.gb"]
+
+    def test_recursive_mode_never_says_it_is_not_recursive(
+            self, tmp_path, monkeypatch):
+        # A listed FILE replaced by a folder mid-import reached the
+        # subfolder branch and printed "folder import is not recursive".
+        (tmp_path / "sub" / "x.gb").mkdir(parents=True)
+        (tmp_path / "sub" / "x.gb" / "inner.gb").write_text(_MIN_GB)
+        real = sc._bulk_import_walk
+
+        def walk_that_saw_a_file(folder):
+            return real(folder)._replace(paths=[folder / "sub" / "x.gb"])
+        monkeypatch.setattr(sc, "_bulk_import_walk", walk_that_saw_a_file)
+        _, failures = sc._bulk_import_folder(tmp_path, recursive=True)
+        assert "not recursive" not in " ".join(r for _, r in failures)
+
+    def test_a_file_that_now_resolves_outside_the_folder_is_refused(
+            self, tmp_path, monkeypatch):
+        # `followlinks=False` holds while WALKING; a subfolder swapped for a
+        # symlink afterwards let a file from elsewhere be loaded, because
+        # the per-file lstat checks only the last path component.
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "x.gb").write_text(_MIN_GB)
+        folder = tmp_path / "import"
+        folder.mkdir()
+        try:
+            (folder / "sub").symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks not supported on this platform")
+        real = sc._bulk_import_walk
+
+        def walk_from_before_the_swap(f):
+            return real(f)._replace(paths=[f / "sub" / "x.gb"])
+        monkeypatch.setattr(sc, "_bulk_import_walk", walk_from_before_the_swap)
+        entries, failures = sc._bulk_import_folder(folder, recursive=True)
+        assert entries == []
+        assert any("outside the chosen folder" in r for _, r in failures)
+
+    def test_never_imports_from_spliceCraft_own_data_folder(self):
+        from pathlib import Path
+        data = Path(sc._state._DATA_DIR)
+        data.mkdir(parents=True, exist_ok=True)
+        (data / "looks_like_a_plasmid.gb").write_text(_MIN_GB)
+        entries, failures = sc._bulk_import_folder(data.parent, recursive=True)
+        assert not any("looks_like" in e.get("source", "") for e in entries)
+        assert any("own data folder" in r for _, r in failures), failures
+
+    def test_a_hostile_subfolder_name_is_scrubbed_in_failure_reasons(
+            self, tmp_path):
+        bad = tmp_path / "ok\x1b[31mRED\u202eTXT"
+        try:
+            bad.mkdir()
+        except OSError:
+            pytest.skip("filesystem refuses control characters in names")
+        (bad / "bad.gb").write_text("not a GenBank record " * 400)
+        _, failures = sc._bulk_import_folder(tmp_path, recursive=True)
+        bad_files, _ = sc._bulk_import_split_failures(tmp_path, failures)
+        (item,) = sc._bulk_import_failures_json(tmp_path, bad_files)
+        for text in (item["path"], item["reason"]):
+            assert "\x1b" not in text and "\u202e" not in text, text
+        assert len(item["reason"]) <= sc._BULK_IMPORT_REASON_MAX
+
+
+class TestImportNeverOverwritesAnotherPlasmidsOriginal:
+    """A `.dna` file's original bytes are stored under its entry id, and the
+    import wrote them BEFORE any caller decided to keep the collection. So an
+    import refused as "already exists", or cancelled, overwrote the original
+    of a plasmid already in the library whose id matched — unrecoverably,
+    since sidecars have no `.bak`. Subfolder imports make same-named `.dna`
+    files routine (an independent review, issue #31 round 2)."""
+
+    @staticmethod
+    def _fixture(tmp_path):
+        import shutil
+        from pathlib import Path
+        src = sorted(Path(__file__).parent.glob("*.dna"))[0]
+        folder = tmp_path / "in"
+        folder.mkdir()
+        shutil.copy(src, folder / src.name)
+        return folder, (folder / src.name).read_bytes()
+
+    def test_an_id_owning_different_original_bytes_is_not_reused(
+            self, tmp_path):
+        folder, ours = self._fixture(tmp_path)
+        (first,), _ = sc._bulk_import_folder(folder)
+        eid = first["id"]
+        theirs = b"ANOTHER PLASMID'S ORIGINAL .dna BYTES"
+        assert sc._save_dna_original(eid, theirs)   # another entry owns it
+        (again,), _ = sc._bulk_import_folder(folder)
+        assert again["id"] != eid
+        assert sc._load_dna_original(eid) == theirs, "overwrote it"
+        assert sc._load_dna_original(again["id"]) == ours
+
+    def test_the_same_file_imported_again_keeps_its_id(self, tmp_path):
+        folder, ours = self._fixture(tmp_path)
+        (first,), _ = sc._bulk_import_folder(folder)
+        (again,), _ = sc._bulk_import_folder(folder)
+        assert again["id"] == first["id"]
+        assert sc._load_dna_original(first["id"]) == ours
+
+
 class TestBulkImportReasonStringHardening:
     """The folder-level reason strings carry names that came off the
     FILESYSTEM (possibly from an unzipped archive) into a Textual toast

@@ -3979,6 +3979,144 @@ class TestNewLibraryEndpoints:
         assert status == 400
 
 
+    # ── Issue #31, round 2: subfolders on request, nothing left behind ──
+
+    def _nested(self, root):
+        for d in ("sub1", "sub2/deeper"):
+            (root / d).mkdir(parents=True)
+        for i in range(2):
+            (root / "sub1" / f"a{i}.gb").write_text(self._MIN_GB)
+            (root / "sub2" / "deeper" / f"b{i}.gb").write_text(self._MIN_GB)
+
+    def test_bulk_import_folder_recursive_imports_nested_records(
+        self, http_server, isolated_library, tmp_path
+    ):
+        self._nested(tmp_path)
+        base, token, _ = http_server
+        status, payload = _http(
+            f"{base}/bulk-import-folder", method="POST",
+            body={"folder": str(tmp_path), "collection": "Deep",
+                  "recursive": True},
+            token=token,
+        )
+        assert status == 200, payload
+        assert payload["n_imported"] == 4
+        assert payload["recursive"] is True
+        assert "notices" not in payload
+
+    def test_bulk_import_folder_recursive_must_be_a_boolean(
+        self, http_server, isolated_library, tmp_path
+    ):
+        self._nested(tmp_path)
+        base, token, _ = http_server
+        for bad in ("yes", 1, "true", None, [True]):
+            status, payload = _http(
+                f"{base}/bulk-import-folder", method="POST",
+                body={"folder": str(tmp_path), "collection": "Deep",
+                      "recursive": bad},
+                token=token,
+            )
+            assert status == 400, (bad, payload)
+        assert "Deep" not in [c["name"] for c in sc._load_collections()]
+
+    def test_create_collection_from_a_folder_that_imports_nothing(
+        self, http_server, isolated_library, tmp_path
+    ):
+        """Mirrors `bulk-import-folder` (2026-09-22): a folder that yields
+        nothing creates NOTHING, so the same call can be retried. It used
+        to answer 200 with an empty collection, and the retry was 409."""
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "sub" / "p.gb").write_text(self._MIN_GB)
+        base, token, _ = http_server
+        status, payload = _http(
+            f"{base}/create-collection", method="POST",
+            body={"name": "From Folder", "folder": str(tmp_path)},
+            token=token,
+        )
+        assert status == 422, payload
+        assert payload["ok"] is False
+        assert "No collection was created" in payload["error"]
+        assert "not recursive" in payload["error"]
+        assert "From Folder" not in [c["name"] for c in sc._load_collections()]
+        # ...and the retry, with subfolders on, is not refused as a duplicate.
+        status, payload = _http(
+            f"{base}/create-collection", method="POST",
+            body={"name": "From Folder", "folder": str(tmp_path),
+                  "recursive": True},
+            token=token,
+        )
+        assert status == 200, payload
+        assert payload["n_plasmids"] == 1
+        assert payload["recursive"] is True
+
+    def test_create_collection_recursive_must_be_a_boolean(
+        self, http_server, isolated_library, tmp_path
+    ):
+        base, token, _ = http_server
+        status, payload = _http(
+            f"{base}/create-collection", method="POST",
+            body={"name": "Bad Flag", "folder": str(tmp_path),
+                  "recursive": "yes"},
+            token=token,
+        )
+        assert status == 400, payload
+        assert "Bad Flag" not in [c["name"] for c in sc._load_collections()]
+
+
+    def test_bulk_import_folder_422_counts_files_not_notices(
+        self, http_server, isolated_library, tmp_path
+    ):
+        """Its 422 listed the folder's own name as a failed FILE, with the
+        not-recursive notice as the "reason" — the mislabelling the success
+        path had already stopped doing, and the docs promise against."""
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "sub" / "p.gb").write_text(self._MIN_GB)
+        base, token, _ = http_server
+        status, payload = _http(
+            f"{base}/bulk-import-folder", method="POST",
+            body={"folder": str(tmp_path), "collection": "Only Nested"},
+            token=token,
+        )
+        assert status == 422, payload
+        assert payload["n_failed"] == 0
+        assert payload["failures"] == []
+        assert any("not recursive" in n for n in payload["notices"])
+
+    def test_create_collection_rejects_a_bad_flag_before_the_name_check(
+        self, http_server, isolated_library, tmp_path
+    ):
+        base, token, _ = http_server
+        _http(f"{base}/create-collection", method="POST",
+              body={"name": "Taken"}, token=token)
+        status, payload = _http(
+            f"{base}/create-collection", method="POST",
+            body={"name": "Taken", "folder": str(tmp_path),
+                  "recursive": "yes"},
+            token=token,
+        )
+        assert status == 400, payload
+
+    def test_recursive_failures_name_the_subfolder(
+        self, http_server, isolated_library, tmp_path
+    ):
+        """Two `bad.gb` in different subfolders used to read as the same
+        failure twice; paths are now relative to the chosen folder."""
+        (tmp_path / "top.gb").write_text(self._MIN_GB)
+        for d in ("a", "b"):
+            (tmp_path / d).mkdir()
+            (tmp_path / d / "bad.gb").write_text("not a record")
+        base, token, _ = http_server
+        status, payload = _http(
+            f"{base}/bulk-import-folder", method="POST",
+            body={"folder": str(tmp_path), "collection": "Mixed Deep",
+                  "recursive": True},
+            token=token,
+        )
+        assert status == 200, payload
+        assert sorted(f["path"] for f in payload["failures"]) == [
+            "a/bad.gb", "b/bad.gb"]
+
+
 class TestNewSearchEndpoints:
     """BLAST + HMMscan parity for agents."""
 
