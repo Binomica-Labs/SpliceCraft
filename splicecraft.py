@@ -43,13 +43,13 @@ from io import StringIO as StringIO
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-__version__ = "1.3.26"
+__version__ = "1.3.27"
 
 # Release date of `__version__`, stamped by release.py alongside the version
 # bump (ISO `YYYY-MM-DD`). Used for the publication year in `--citation` /
 # CITATION.cff — the CURRENT year would be wrong for anyone citing an older
 # install, so the year travels with the build rather than the clock.
-_RELEASE_DATE = "2026-12-18"
+_RELEASE_DATE = "2026-12-20"
 
 # `_RUNTIME_PLATFORM` (the once-at-import platform string, INV-36) lives in
 # splicecraft_util (L0) so the hub + the backup sibling share one cached value;
@@ -4147,28 +4147,461 @@ _BABS_REPO_URL = "https://github.com/ATinyGreenCell/babs"
 _BABS_SETUP_HELP = (
     "splicecraft babs-setup — install the Babs research engine for the BABS tab\n"
     "\n"
-    "Clones the Babs repo and runs its bootstrap (venv + pinned deps + Ollama models), so the\n"
-    "BABS Paper scraper and corpus-grounded chat work without any manual setup. Idempotent —\n"
-    "re-run any time to refresh.\n"
+    "Clones the Babs repo and runs its bootstrap (venv + pinned deps + Ollama models + the\n"
+    "nightly corpus-update timer), so the BABS Paper scraper, Learn tab and corpus recall work\n"
+    "without any manual setup. Idempotent — re-run any time to refresh: an existing\n"
+    "babs.local.env keeps its model choice and every other setting in it. (The bootstrap\n"
+    "rewrites that file, so a copy is put in the checkout's knowledge_base/ first and removed\n"
+    "once every setting is confirmed carried over; a line that can't be carried over on its\n"
+    "own keeps the copy, and says where.)\n"
     "\n"
     "Usage:\n"
-    "  splicecraft babs-setup [--dir PATH] [--no-bootstrap]\n"
+    "  splicecraft babs-setup [--dir PATH] [--update] [--no-bootstrap]\n"
     "  splicecraft babs-setup --help, -h\n"
     "\n"
     f"  Default location: $SPLICECRAFT_BABS_HOME, else ~/babs.   Repo: {_BABS_REPO_URL}\n"
-    "  --no-bootstrap clones only (you run bootstrap.sh / set up the venv yourself).\n"
+    "  --update        fast-forward an EXISTING checkout first (git pull --ff-only on its main\n"
+    "                  branch). Never switches branch, never stashes or discards your edits —\n"
+    "                  when it can't update cleanly it says what to run instead. Without this\n"
+    "                  flag an existing checkout's code is left exactly as it is.\n"
+    "  --no-bootstrap  clone / update only (you run bootstrap.sh / set up the venv yourself).\n"
+    "\n"
+    "  A checkout too old for this SpliceCraft is reported, with the fix, instead of being\n"
+    "  bootstrapped: `Babs ready` is only printed when the BABS tab will actually work —\n"
+    "  which includes the checkout being one SpliceCraft looks at ($SPLICECRAFT_BABS_HOME,\n"
+    "  $BABS_HOME, its babs_home setting, ~/babs).\n"
+    "  To pick a different model, pass it the way bootstrap.sh takes it:\n"
+    "    BABS_CHAT_MODEL=<ollama tag> splicecraft babs-setup\n"
+    "  Setup stops, having changed nothing, when the existing babs.local.env names a model\n"
+    "  in a way it can't read, or points Babs at an Ollama address where nothing is listening.\n"
 )
 
 
+def _babs_setup_update_checkout(target) -> bool:
+    """`babs-setup --update`: fast-forward an existing checkout. True if git reports success.
+
+    Deliberately narrow. The babs repo's own rule is that a code update is a deliberate act
+    (its self-update grows the corpus, never the code), so this runs only when asked; it is
+    `--ff-only`, which cannot rewrite, merge or drop anything; and it NEVER switches branch,
+    stashes or discards — a checkout parked on a side branch with local edits is the user's
+    work in progress, and the right move there is to say exactly what to run."""
+    import shlex
+    import subprocess
+    # Ask GIT, not the HEAD file: this path may run a process, and git is the only
+    # reader that is right for every layout (a reftable checkout's HEAD file holds a
+    # placeholder, a linked worktree's `.git` is a file).
+    try:
+        asked = subprocess.run(["git", "-C", str(target), "symbolic-ref", "--short", "-q", "HEAD"],
+                               capture_output=True, text=True, timeout=30)
+        branch = asked.stdout.strip() if asked.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        branch = ""
+    # No answer (a detached HEAD, or not something git recognises): what the file says.
+    branch = branch or _babs.engine_branch(target)
+    q = shlex.quote(str(target))
+    if branch is None:
+        print(f"babs-setup: {target} is not on a branch (no .git here, or a detached HEAD), "
+              f"so it can't be fast-forwarded. Update it by hand: cd {q} && git checkout "
+              f"{_BABS_DEFAULT_BRANCH} && git pull", file=sys.stderr)
+        return False
+    if branch != _BABS_DEFAULT_BRANCH:
+        print(f"babs-setup: {target} is on branch '{branch}', not {_BABS_DEFAULT_BRANCH} — "
+              f"leaving it alone (switching branches could bury work in progress). To move it "
+              f"yourself:\n    cd {q}\n    git stash        # only if `git status` shows "
+              f"edits you want to keep\n    git checkout {_BABS_DEFAULT_BRANCH}\n    git pull",
+              file=sys.stderr)
+        return False
+    print(f"Updating {target} (git pull --ff-only) ...")
+    try:
+        # The three -c overrides are what make "never stashes" TRUE: with
+        # merge.autoStash (or pull.rebase + rebase.autoStash) in the user's git config,
+        # a plain `pull --ff-only` stashes local edits, fast-forwards, re-applies the
+        # stash — and exits 0 with conflict markers in the engine's scripts.
+        rc = subprocess.call(["git", "-c", "merge.autoStash=false",
+                              "-c", "rebase.autoStash=false", "-c", "pull.rebase=false",
+                              "-C", str(target), "pull", "--ff-only"])
+    except OSError as exc:
+        print(f"babs-setup: couldn't run git: {exc}", file=sys.stderr)
+        return False
+    if rc != 0:
+        print(f"babs-setup: git could not fast-forward {target} (offline, or local commits / "
+              f"edits are in the way). Nothing was changed — see git's message above.",
+              file=sys.stderr)
+        return False
+    return True
+
+
+_BABS_ENV_GUARD_MAX_BYTES = 4 * 1024 * 1024
+# The lines bootstrap.sh itself writes into babs.local.env. For THESE, an explicit value
+# in the caller's environment is an instruction (including an empty one: "drop it"), so a
+# line bootstrap left out on that instruction is not put back. Every other line in the
+# file is one bootstrap knows nothing about and always goes back.
+_BABS_BOOTSTRAP_KEYS = frozenset({
+    "BABS_CHAT_MODEL", "BABS_EMBED_MODEL", "BABS_ANSWER_NUM_CTX", "BABS_AGENT_NUM_CTX"})
+
+
+_BABS_MODEL_KEYS = ("BABS_CHAT_MODEL", "BABS_EMBED_MODEL")
+
+
+def _babs_setup_say(text: str, *, out: bool = False) -> None:
+    """A babs-setup notice (stderr; ``out`` for stdout) that can never stop the work
+    around it. These are printed in the middle of putting a file back: with the stream a
+    closed pipe (`... 2>&1 | head`) or a dropped terminal a plain print raised, and the
+    restore that came after it never ran."""
+    try:
+        print(text, file=sys.stdout if out else sys.stderr)
+    except (OSError, ValueError):
+        pass
+
+
+def _babs_setup_write_private(path, data: bytes, mode: int) -> None:
+    """Write ``data`` to a NEW file that at no moment has looser permissions than ``mode``.
+    Both files babs-setup writes can hold API keys, and write-then-chmod leaves one readable
+    by every user on the box for the instant in between. Raises OSError."""
+    try:
+        os.unlink(path)                 # a leftover from a killed run: its mode is not ours
+    except FileNotFoundError:
+        pass
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except OSError:
+            pass                        # a filesystem that cannot fsync still has the bytes
+    if sys.platform != "win32":
+        os.chmod(path, mode)            # the umask can only have narrowed it: make it exact
+
+
+def _babs_setup_snapshot_env(target):
+    """Before bootstrap.sh runs: ``(info, refusal)``.
+
+    ``info`` is the checkout's babs.local.env as it stands — the parsed settings plus the
+    exact ``bytes`` — or None when there is no such file. ``refusal`` is a sentence when the
+    file IS there but cannot be held (unreadable, absurdly large): bootstrap.sh rewrites
+    that file, so going ahead would destroy something that could not even be looked at.
+    (It used to print "copy it somewhere first" and start the bootstrap in the same
+    breath.)"""
+    path = Path(target) / _babs.ENGINE_ENV_FILE
+    try:
+        if not path.is_file():
+            return None, None
+        size = path.stat().st_size
+        if size > _BABS_ENV_GUARD_MAX_BYTES:
+            return None, f"{path} is unusually large ({size // (1024 * 1024)} MiB)"
+        blob = path.read_bytes()
+    except OSError as exc:
+        return None, f"{path} couldn't be read ({exc})"
+    info = _babs.read_engine_env(target)
+    info["bytes"] = blob
+    return info, None
+
+
+def _babs_setup_copy_glob() -> str:
+    # A function, not a constant: `_babs` is imported further down this module.
+    return _babs.ENGINE_ENV_FILE + ".before-setup-*.bak"
+
+
+def _babs_setup_save_copy(target, before) -> dict:
+    """WRITE-AHEAD: put the existing babs.local.env on disk, whole, BEFORE bootstrap.sh
+    gets to rewrite it. ``{pending, kept}`` — the copy just written, or an identical one a
+    previous run already kept (then nothing new is written). Raises OSError; the caller
+    refuses to run the bootstrap rather than run it without the net.
+
+    The copy used to exist only in this process's memory, so anything that ended the
+    process between the rewrite and the put-back — a kill, an out-of-memory, the power —
+    took the dropped lines with it. Where and under what name is not free either:
+    ``knowledge_base/`` is gitignored (this file is where API keys live), and babs' own
+    push_corpus.sh ships that directory to other machines but skips ``*.bak``, so the name
+    ends in it. 0600 from the moment it exists."""
+    if not before or (before.get("plain")
+                      and set(before.get("raw", {})) <= _BABS_BOOTSTRAP_KEYS):
+        return {"pending": None, "kept": None}     # only lines bootstrap rewrites itself
+    folder = Path(target) / "knowledge_base"
+    folder.mkdir(parents=True, exist_ok=True)
+    for old in sorted(folder.glob(_babs_setup_copy_glob())):
+        if ".pending." in old.name:
+            continue
+        try:
+            if old.read_bytes() == before["bytes"]:
+                return {"pending": None, "kept": old}
+        except OSError:
+            continue
+    stem = f"{_babs.ENGINE_ENV_FILE}.before-setup-{time.strftime('%Y%m%d-%H%M%S')}"
+    dest, n = folder / f"{stem}.pending.bak", 1
+    while dest.exists() or (folder / dest.name.replace(".pending.bak", ".bak")).exists():
+        n += 1
+        dest = folder / f"{stem}-{n}.pending.bak"
+    _babs_setup_write_private(dest, before["bytes"], 0o600)
+    return {"pending": dest, "kept": None}
+
+
+def _babs_setup_unfinished_copies(target) -> "list[Path]":
+    """Write-ahead copies an EARLIER run never got to resolve — it was cut short after
+    the rewrite. Newest first."""
+    try:
+        folder = Path(target) / "knowledge_base"
+        return sorted((p for p in folder.glob(_babs_setup_copy_glob())
+                       if ".pending." in p.name), reverse=True)
+    except OSError:
+        return []
+
+
+def _babs_setup_bootstrap_env(before) -> "tuple[dict, list[str], list[str]]":
+    """The environment bootstrap.sh is run in: ``(env, passed, taken)``.
+
+    * The four settings bootstrap itself records (`_BABS_BOOTSTRAP_KEYS`) come from the
+      SHELL when the shell has them — that is bootstrap's documented way of changing a
+      model — and otherwise from the existing file, so a re-run records the same choice
+      instead of resetting it to the default. ``taken`` names the ones where the shell
+      and the file DISAGREE, because the shell's value is not always a decision: a shell
+      in which babs' venv was activated carries the file's values from that moment, and
+      a hand edit made since would be silently reverted.
+    * Everything else in the file (an OLLAMA_HOST, an API key) is the engine's own
+      setting and WINS over the shell, exactly as it does for the jobs SpliceCraft
+      launches — so bootstrap's model checks go to the server those jobs will use.
+    ``passed`` names what was handed over from the file (for the note on a failure)."""
+    env = dict(os.environ)
+    passed: "list[str]" = []
+    taken: "list[str]" = []
+    if not before:
+        return env, passed, taken
+    known = before.get("vars", {})
+    for name in before.get("unset", []):
+        if name not in _BABS_BOOTSTRAP_KEYS and name not in _babs.ENGINE_ENV_PER_LAUNCH:
+            env.pop(name, None)
+    for key, value in known.items():
+        if key in _babs.ENGINE_ENV_PER_LAUNCH:
+            continue
+        if key in _BABS_BOOTSTRAP_KEYS and key in os.environ:
+            if os.environ[key] != value:
+                taken.append(key)
+            continue
+        env[key] = value
+        passed.append(key)
+    for key in sorted(_BABS_BOOTSTRAP_KEYS):
+        if os.environ.get(key) and key not in known and key not in taken:
+            taken.append(key)                      # the file does not set it; the shell does
+    return env, passed, taken
+
+
+def _babs_setup_ollama_listening(host: str) -> "bool | None":
+    """Is anything listening where babs.local.env points the engine's Ollama? None for
+    the standard local address — bootstrap.sh starting an Ollama THERE is the normal
+    path — or a value that is not a host.
+
+    Asked because babs-setup now hands the file's OLLAMA_HOST to bootstrap.sh, and
+    bootstrap, finding nothing at $OLLAMA_HOST, runs `ollama serve` — which binds to
+    $OLLAMA_HOST. With the file pointing at a bridge or a proxy that happens to be down,
+    that put a plain Ollama on the bridge's port, where the bridge then could not come
+    back up."""
+    import socket
+    from urllib.parse import urlsplit
+    text = (host or "").strip()
+    scheme = "://" in text
+    try:
+        parts = urlsplit(text if scheme else "//" + text)
+        name, port = parts.hostname, parts.port
+    except ValueError:
+        return None
+    if not name:
+        return None
+    if port is None:                               # == the Ollama client's own defaults
+        port = {"http": 80, "https": 443}.get(parts.scheme, 11434) if scheme else 11434
+    if name in ("localhost", "127.0.0.1", "::1", "0.0.0.0") and port == 11434:
+        return None
+    try:
+        with socket.create_connection((name, port), timeout=4):
+            return True
+    except OSError:
+        return False
+
+
+def _babs_setup_blind_models(before) -> "list[str]":
+    """The model settings bootstrap.sh would be choosing BLIND: the existing babs.local.env
+    names them (or may name them) in a way that cannot be read here, and the command line
+    does not name them either. bootstrap takes its models from the environment and falls
+    back to its own defaults, so it would quietly swap them — a 4.7 GB chat model nobody
+    asked for, or, far worse, a different EMBEDDING model from the one the corpus index was
+    built with, recorded as this machine's choice and used for every vector added after.
+    Empty when each model is readable, explicitly given, or genuinely not set."""
+    if not before:
+        return []
+    known, written = before.get("vars", {}), before.get("raw", {})
+    text = before.get("text") or ""
+    code = "\n".join(ln for ln in text.split("\n") if not ln.lstrip().startswith("#"))
+    blind = []
+    for key in _BABS_MODEL_KEYS:
+        if os.environ.get(key) or key in known:
+            continue                               # given, or readable: nothing is guessed
+        if key in written:
+            blind.append(key)                      # its own line needs a shell
+        elif not before.get("plain", True) and (
+                _babs._env_reassigned_in(key, code) if text
+                else key.encode() in (before.get("bytes") or b"")):
+            # Some line of the file was not applied, and the file DOES set this name
+            # somewhere — on a line shared with another setting, under shell code, past
+            # an open quote, or in a file that is not text at all. (A file that never
+            # sets the name cannot be choosing it: no refusal.)
+            blind.append(key)
+    return blind
+
+
+def _babs_setup_trap_signals() -> dict:
+    """While bootstrap.sh runs, make a hang-up or a `kill` raise KeyboardInterrupt, so the
+    `finally` that puts babs.local.env back still runs. bootstrap rewrites that file at
+    step 4 of 7 and then indexes the corpus, which can take minutes; a dropped SSH session
+    in that window killed this process where it stood — file rewritten, nothing left to
+    restore the lines it dropped. Only the FIRST signal interrupts: a second one (Ctrl-C
+    pressed twice, the usual way to press it) must not cut the restore itself short.
+    Returns what `_babs_setup_untrap_signals` needs."""
+    import signal
+    fired = []
+
+    def _interrupt(signum, _frame):
+        if fired:
+            return
+        fired.append(signum)
+        raise KeyboardInterrupt(f"signal {signum}")
+
+    saved = {}
+    for name in ("SIGINT", "SIGHUP", "SIGTERM"):
+        sig = getattr(signal, name, None)          # Windows has no SIGHUP
+        if sig is None:
+            continue
+        try:
+            saved[sig] = signal.signal(sig, _interrupt)
+        except (ValueError, OSError):              # not the main thread: leave it alone
+            pass
+    return saved
+
+
+def _babs_setup_untrap_signals(saved: dict) -> None:
+    import signal
+    for sig, old in saved.items():
+        try:
+            signal.signal(sig, signal.SIG_DFL if old is None else old)
+        except (ValueError, OSError, TypeError):
+            pass
+
+
+def _babs_setup_keep_env(target, before, copy=None) -> "list[str]":
+    """After bootstrap.sh: put back what it dropped from babs.local.env. Returns the names
+    restored.
+
+    bootstrap.sh REWRITES the file from scratch with only its own model lines, so a re-run
+    silently deleted everything else a user had put there — an OLLAMA_HOST pointing at
+    another box, an API key — and the next nightly update ran against the wrong server.
+    The lost lines go back VERBATIM, as they were written (never re-quoted: this file is
+    sourced by a shell), in the order they had, after bootstrap's own, closed by an
+    `export` so the shell exports them and systemd — which ignores a line with no '=' —
+    still reads the rest.
+
+    ``copy`` is the write-ahead copy from `_babs_setup_save_copy`. It is thrown away only
+    when everything the old file said is provably in the new one. Whenever that cannot be
+    promised (the old file held something that is not a plain setting — a multi-line
+    value, shell code, an `unset`; the NEW file cannot be read line by line; the append
+    itself failed), the copy is KEPT and its path printed.
+
+    Runs from a `finally`, so it must finish whatever state the terminal is in: every
+    notice goes through `_babs_setup_say`, which cannot raise."""
+    if not before:
+        return []
+    copy = copy or {"pending": None, "kept": None}
+    pending = copy.get("pending")
+
+    def discard() -> None:
+        if pending is not None:
+            try:
+                os.unlink(pending)
+            except OSError:
+                pass
+
+    def keep():
+        """Promote the write-ahead copy to a kept one; the path to tell the user."""
+        if pending is None:
+            return copy.get("kept")
+        final = pending.with_name(pending.name.replace(".pending.bak", ".bak"))
+        try:
+            os.replace(pending, final)
+            return final
+        except OSError:
+            return pending
+
+    path = Path(target) / _babs.ENGINE_ENV_FILE
+    try:
+        now = path.read_bytes() if path.is_file() else b""
+    except OSError:
+        now = b""
+    if now == before["bytes"]:
+        discard()
+        return []                                  # bootstrap never got as far as rewriting it
+    after = _babs.read_engine_env(target)
+    readable = bool(after.get("present") and after.get("complete", True))
+    # Appending under a file we can't read risks overriding what it says: then nothing.
+    lost = [k for k in before.get("raw", {}) if k not in after.get("raw", {})
+            and not (k in _BABS_BOOTSTRAP_KEYS and k in os.environ)] if readable else []
+    failure = None
+    if lost:
+        block = ["", "# Carried over by `splicecraft babs-setup`: bootstrap.sh rewrites this "
+                 "file with only its", "# own model lines, and these were in it before."]
+        # In FILE order, not key by key: a line that reads another variable means what it
+        # meant only in its place among the others.
+        block += [line for key, line in before.get("lines", []) if key in lost]
+        block.append("export " + " ".join(lost))
+        payload = ((b"" if (not now or now.endswith(b"\n")) else b"\n")
+                   + ("\n".join(block) + "\n").encode("utf-8"))
+        # APPENDED in place, in one go, rather than written to a temp file and renamed
+        # over. A temp file beside this one would hold the same API keys under a name the
+        # babs repo's .gitignore does not cover, one `git add -A` from being published if
+        # a crash ever left it behind; and a rename would turn a babs.local.env that is a
+        # symlink (kept in a dotfiles repo) into a stray regular file, and reset its mode
+        # and owner. Appending follows the link and keeps all three, exactly as
+        # bootstrap's own `> babs.local.env` does.
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND)
+            try:
+                view = memoryview(payload)
+                while view:
+                    view = view[os.write(fd, view):]
+                try:
+                    os.fsync(fd)
+                except OSError:
+                    pass
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            failure, lost = exc, []
+    if failure is None and readable and before.get("plain", True):
+        discard()                                  # everything it said is in the new file
+        return lost
+    where = keep()
+    saved = (f"It is saved, whole, at {where} — compare the two." if where is not None
+             else "It held only the model lines bootstrap.sh writes itself.")
+    if failure is not None:
+        _babs_setup_say(f"babs-setup: bootstrap.sh rewrote {_babs.ENGINE_ENV_FILE} and the "
+                        f"lines it dropped could not be put back ({failure}). {saved}")
+    else:
+        _babs_setup_say(f"babs-setup: bootstrap.sh rewrote {_babs.ENGINE_ENV_FILE}, and not "
+                        f"every line of the previous one can be carried over automatically. "
+                        f"{saved}")
+    return lost
+
+
 def _run_babs_setup_subcommand(argv: "list[str]") -> int:
-    """Entry point for `splicecraft babs-setup`: clone + bootstrap the Babs engine so the BABS
-    tab's scraper + corpus-grounded chat work. Idempotent. Returns a shell exit code."""
+    """Entry point for `splicecraft babs-setup`: clone (or, with --update, fast-forward) +
+    bootstrap the Babs engine so the BABS tab's scraper, Learn tab and corpus recall work.
+    Idempotent. Returns a shell exit code — 0 only when it did what was asked AND the
+    checkout can do everything this SpliceCraft shells."""
+    import shlex
     import shutil
     import subprocess
     parser = _SubcommandParser(prog="splicecraft babs-setup", add_help=False)
     parser.add_argument("--help", "-h", action="store_true", dest="want_help")
     parser.add_argument("--dir", metavar="PATH", default=None)
     parser.add_argument("--no-bootstrap", action="store_true")
+    parser.add_argument("--update", action="store_true")
     try:
         args = parser.parse_args(list(argv))
     except _CliExit as exc:
@@ -4177,14 +4610,28 @@ def _run_babs_setup_subcommand(argv: "list[str]") -> int:
         print(_BABS_SETUP_HELP)
         return 0
 
-    target = Path(args.dir or os.environ.get("SPLICECRAFT_BABS_HOME")
-                  or os.environ.get("BABS_HOME") or "~/babs").expanduser()
+    try:
+        # ABSOLUTE: the bootstrap runs with the checkout as its working directory, so a
+        # relative `--dir babs` looked for babs/babs/bootstrap.sh.
+        target = Path(os.path.abspath(Path(
+            args.dir or os.environ.get("SPLICECRAFT_BABS_HOME")
+            or os.environ.get("BABS_HOME") or "~/babs").expanduser()))
+    except RuntimeError as exc:                    # `~nosuchuser/babs`
+        print(f"babs-setup: can't work out where that is ({exc}).", file=sys.stderr)
+        return 1
+    quoted = shlex.quote(str(target))              # for the commands printed to be pasted
     if not shutil.which("git"):
         print("babs-setup: `git` not found on PATH — install git, then re-run.", file=sys.stderr)
         return 1
 
-    if (target / "bb_snowball.py").is_file():
+    existing = _babs.is_engine_checkout(target)
+    if existing:
         print(f"Babs already present at {target} — skipping clone.")
+        if args.update and not _babs_setup_update_checkout(target):
+            # The update that was asked for did not happen, and why is on the screen.
+            # Stop there: going on to minutes of bootstrap and a closing "Babs ready"
+            # would bury it, and exit 0 would tell a script it had worked.
+            return 1
     else:
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -4193,31 +4640,172 @@ def _run_babs_setup_subcommand(argv: "list[str]") -> int:
             return 1
         print(f"Cloning {_BABS_REPO_URL} -> {target} ...")
         rc = subprocess.call(["git", "clone", _BABS_REPO_URL, str(target)])
-        if rc != 0 or not (target / "bb_snowball.py").is_file():
+        if rc != 0 or not _babs.is_engine_checkout(target):
             print("babs-setup: clone failed (network down, or a non-Babs directory is already "
                   f"at {target}).", file=sys.stderr)
             return rc or 1
+    as_new_as_its_remote = (not existing) or args.update
+
+    # Is this checkout one the BABS tab can actually drive? Checked BEFORE the bootstrap: a
+    # stale checkout used to be bootstrapped (minutes of venv + model pulls, by a
+    # bootstrap.sh as old as the rest) and then declared "ready" while the Learn tab said
+    # the repo was not found. Say it first, with the fix, and stop.
+    lacks = _babs.engine_missing(target)
+    if lacks and not as_new_as_its_remote:
+        text = _babs_outdated_text(
+            {"home": target, "missing": lacks, "branch": _babs.engine_branch(target)})
+        print(f"babs-setup: {text[:1].upper()}{text[1:]}.", file=sys.stderr)
+        return 1
+    # A checkout that is as new as its remote — a FRESH clone, or one `--update` has just
+    # fast-forwarded — and still lacks something is not stale: then it is SpliceCraft that is
+    # behind, and "update the checkout" would send the user round in a circle. Set the engine
+    # up anyway (most of the tab will work) and say so at the end.
 
     boot = target / "bootstrap.sh"
+    taken: "list[str]" = []
     if args.no_bootstrap:
-        print(f"Cloned only (--no-bootstrap). Finish setup with:  cd {target} && ./bootstrap.sh")
+        print(f"{'Left' if existing else 'Cloned'} as is (--no-bootstrap). To build its venv, "
+              f"models and nightly timer:  cd {quoted} && ./bootstrap.sh")
     elif boot.is_file():
-        print(f"Running {boot.name} (venv + deps + Ollama models — this can take a while) ...")
+        # bootstrap.sh takes its model choice from the ENVIRONMENT and rewrites
+        # babs.local.env from scratch. Everything below, up to the call, makes sure that
+        # is safe to let it do — and refuses, having changed nothing, when it is not.
+        before, refusal = _babs_setup_snapshot_env(target)
+        if refusal:
+            print(f"babs-setup: {refusal}. bootstrap.sh rewrites that file, so nothing was "
+                  f"run — fix it or move it aside, then re-run.", file=sys.stderr)
+            return 1
+        blind = _babs_setup_blind_models(before)
+        if blind:
+            # Refused BEFORE the minutes of venv + model pulls, not explained after them.
+            print(f"babs-setup: can't tell what {target / _babs.ENGINE_ENV_FILE} sets "
+                  f"{' and '.join(blind)} to (the line needs a shell to work out, or the file "
+                  f"can't be read line by line), and bootstrap.sh would record its own default "
+                  f"in its place — for the embedding model, one that no longer matches the "
+                  f"corpus index. Nothing was changed. Re-run naming "
+                  f"{'it' if len(blind) == 1 else 'them'}:\n    "
+                  f"{' '.join(k + '=<ollama tag>' for k in blind)} splicecraft babs-setup "
+                  f"--dir {quoted}", file=sys.stderr)
+            return 1
+        host = ((before or {}).get("vars", {}).get("OLLAMA_HOST") or "").strip()
+        if host and _babs_setup_ollama_listening(host) is False:
+            print(f"babs-setup: {_babs.ENGINE_ENV_FILE} points Babs at an Ollama on "
+                  f"{_babs.engine_config(target, {})['ollama_host']}, and nothing is listening "
+                  f"there. bootstrap.sh would start a NEW Ollama on that address — in the way "
+                  f"of whatever normally serves it. Start that server, then re-run. Nothing "
+                  f"was changed.", file=sys.stderr)
+            return 1
+        for old in _babs_setup_unfinished_copies(target)[:3]:
+            print(f"babs-setup: note — an earlier run was cut short after bootstrap.sh had "
+                  f"rewritten {_babs.ENGINE_ENV_FILE}. The file as it was before that run is "
+                  f"still at {old}: compare it with the current one, then delete it.",
+                  file=sys.stderr)
         try:
-            rc = subprocess.call(["bash", str(boot)], cwd=str(target))
+            copy = _babs_setup_save_copy(target, before)
+        except OSError as exc:
+            print(f"babs-setup: couldn't save a safety copy of {_babs.ENGINE_ENV_FILE} "
+                  f"({exc}), and bootstrap.sh rewrites that file — so nothing was run.",
+                  file=sys.stderr)
+            return 1
+        env, passed, taken = _babs_setup_bootstrap_env(before)
+        if taken:
+            print(f"babs-setup: note — using {', '.join(taken)} from this shell's environment "
+                  f"rather than {_babs.ENGINE_ENV_FILE}, which says otherwise. That is how a "
+                  f"setting is changed. But a shell in which Babs' venv was activated still "
+                  f"carries the file's values from that moment: if you have edited the file "
+                  f"since, stop now (Ctrl-C) and run this from a new shell instead.",
+                  file=sys.stderr)
+        print(f"Running {boot.name} (venv + deps + Ollama models — this can take a while) ...")
+        trapped = _babs_setup_trap_signals()
+        try:
+            rc = subprocess.call(["bash", str(boot)], cwd=str(target), env=env)
         except OSError as exc:
             print(f"babs-setup: couldn't run bootstrap.sh: {exc}", file=sys.stderr)
             return 1
+        finally:
+            # In a `finally`, and so also on a failure, on Ctrl-C and on a hang-up: by then
+            # the file may already be rewritten, and this is the only thing that puts back
+            # what was dropped from it.
+            try:
+                kept = _babs_setup_keep_env(target, before, copy)
+            finally:
+                _babs_setup_untrap_signals(trapped)
+            if kept:
+                _babs_setup_say(
+                    f"Kept your {', '.join(kept)} setting{'s' if len(kept) != 1 else ''} in "
+                    f"{_babs.ENGINE_ENV_FILE} (bootstrap.sh rewrites the file without "
+                    f"{'them' if len(kept) != 1 else 'it'}).", out=True)
         if rc != 0:
             print(f"babs-setup: bootstrap.sh exited {rc} — see its output above.", file=sys.stderr)
+            if passed:
+                # Its error names a VALUE, not where the value came from.
+                print(f"  note: it was given {', '.join(passed[:8])} from "
+                      f"{_babs.ENGINE_ENV_FILE} — if its error is about one of those, that "
+                      f"file is where to fix it.", file=sys.stderr)
             return rc
     else:
         print(f"(no bootstrap.sh at {target} — set up its venv manually: "
-              f"cd {target} && python3 -m venv venv && venv/bin/pip install -r requirements.txt)")
+              f"cd {quoted} && python3 -m venv venv && venv/bin/pip install -r requirements.txt)")
 
-    print(f"\nBabs ready at {target}. Open SpliceCraft -> BABS for the Paper scraper + "
-          "corpus-grounded chat.")
-    return 0
+    status = _babs_engine_status(target)
+    cfg = status["config"]
+    if status["missing"]:
+        print(f"\nbabs-setup: Babs is installed at {target}, but the Babs repo no longer has "
+              f"{', '.join(status['missing'][:8])}, which this SpliceCraft runs — SpliceCraft "
+              f"is the older of the two, so part of the BABS tab will not work until you "
+              f"update it (`splicecraft update`).", file=sys.stderr)
+        return 1
+    # "Ready" is a claim about the BABS TAB, so it is checked against where the tab looks —
+    # which is not necessarily where this command was pointed.
+    found = _babs_setup_app_finds(target)
+    if not status["ready"]:
+        print(f"\nThe Babs checkout at {target} is current, but it has no venv yet — the BABS "
+              "tab's jobs will not run until its bootstrap has.")
+    elif found is True:
+        print(f"\nBabs ready at {target}. Open SpliceCraft -> BABS for the Paper scraper, the "
+              "Learn tab and corpus recall.")
+    else:
+        print(f"\nThe Babs engine at {target} is set up, but SpliceCraft will not use it: "
+              f"{found}. To point SpliceCraft at this one:\n"
+              f"    export SPLICECRAFT_BABS_HOME={quoted}")
+    print(f"  jobs run on: chat {cfg['chat_model'] or '(none)'} · embed "
+          f"{cfg['embed_model'] or '(none)'} · Ollama {cfg['ollama_host']}")
+    for key in cfg["empty"]:
+        print(f"  note: {key} is set but empty — Babs does not fall back to its default for "
+              f"an empty value, so a job that needs that model will fail. Give it a model "
+              f"name, or remove the line.", file=sys.stderr)
+    for note in cfg["problems"][:4]:
+        print(f"  note: {_babs.ENGINE_ENV_FILE} {note}", file=sys.stderr)
+    if taken:
+        print(f"  note: {', '.join(taken)} came from this shell's environment, not from the "
+              f"value {_babs.ENGINE_ENV_FILE} had (see the note above the bootstrap output).",
+              file=sys.stderr)
+    if status["update"]["timer"] == "disabled":
+        print("  note: the nightly corpus update is switched off — turn it on with: "
+              "systemctl --user enable --now babs-update.timer", file=sys.stderr)
+    # Not ready is a failure of THIS command unless not bootstrapping was the request.
+    return 0 if (status["ready"] or args.no_bootstrap) else 1
+
+
+def _babs_setup_app_finds(target):
+    """True when the BABS tab would use the checkout at ``target``; otherwise a clause
+    saying what it uses instead. `babs-setup --dir X` used to end "Babs ready at X. Open
+    SpliceCraft -> BABS" for an X the app never looks at."""
+    try:
+        app_home = _learn_resolve_babs_home()
+    except Exception:              # a broken settings file must not fail a finished setup
+        app_home = None
+    try:
+        if app_home is not None and Path(app_home).resolve() == Path(target).resolve():
+            return True
+        if not _babs_home_allowed(Path(target)):
+            return "it is inside SpliceCraft's own data directory, where an engine is refused"
+    except (OSError, RuntimeError, ValueError):
+        pass
+    looks = ("it looks in $SPLICECRAFT_BABS_HOME, then $BABS_HOME, its babs_home setting "
+             "and ~/babs")
+    return f"{looks}, and finds {app_home}" if app_home is not None else (
+        f"{looks}, and this is none of them")
 
 
 def _run_logs_subcommand(argv: "list[str]") -> int:
@@ -40040,8 +40628,8 @@ class BabsScreen(Screen):
         (mid-conversation, when a gap shows up) had no path to it."""
         home = _learn_resolve_babs_home()
         if home is None:
-            self._sys_note("[yellow]Babs repo not found.[/yellow] [dim]Run "
-                           "`splicecraft babs-setup` first.[/dim]")
+            self._sys_note(f"[yellow]Can't start learning.[/yellow] "
+                           f"[dim]{_esc(_babs_unavailable_reason())}[/dim]")
             return
         topic = topic[:200]
         if _learn_session_running(home, _learn_slug(topic)):
@@ -40178,7 +40766,10 @@ class BabsScreen(Screen):
         + its enabled state. A learn-pack-only corpus counts: a user whose whole knowledge base
         came from the Learn tab must still be able to turn recall on."""
         home = self._resolve_babs_home()
-        if home is None:
+        # ... and the engine there can actually RETRIEVE: a checkout that predates
+        # `rag_bot.py --retrieve` has a corpus on disk and no way to recall from it, so
+        # the toggle promised what every turn then failed to deliver.
+        if home is None or _babs_engine_lacks("recall"):
             return False
         try:
             corpus = home / "knowledge_base" / "corpus.jsonl"
@@ -40205,8 +40796,13 @@ class BabsScreen(Screen):
     @on(Button.Pressed, "#babs-ground")
     def _on_ground_toggle(self, _event=None) -> None:
         if not self._corpus_available():
-            self.app.notify("No Babs corpus found. Grow one in the Learn or Paper scraper tab, "
-                            "or run `splicecraft babs-setup`.", severity="information")
+            if self._resolve_babs_home() is not None and _babs_engine_lacks("recall"):
+                self.app.notify(f"Can't recall: {_babs_unavailable_reason()}.",
+                                severity="warning")
+            else:
+                self.app.notify("No Babs corpus found. Grow one in the Learn or Paper scraper "
+                                "tab, or run `splicecraft babs-setup`.",
+                                severity="information")
             return
         self._grounded = not self._grounded
         _set_setting("babs_recall", self._grounded)
@@ -41295,9 +41891,12 @@ class BabsScreen(Screen):
                     self._sys_note(f"[dim]remembered [b]{_esc(slug)}[/b] — Babs will recall this in "
                                    "future sessions.[/dim]")
                 else:
-                    self._sys_note("[yellow]Couldn't save that memory.[/yellow] [dim](No Babs repo? "
-                                   "Clone github.com/ATinyGreenCell/babs to ~/babs or set "
-                                   "$SPLICECRAFT_BABS_HOME.)[/dim]")
+                    # WHY, when the engine is the reason — this was the one site still
+                    # saying "No Babs repo? Clone ..." about a checkout that is there.
+                    why = (_babs_unavailable_reason() if _babs_engine_lacks("memory")
+                           else "The memory store refused it - see the Babs repo's logs")
+                    self._sys_note(f"[yellow]Couldn't save that memory.[/yellow] "
+                                   f"[dim]{_esc(why)}.[/dim]")
         elif cmd in ("memory", "memories"):
             # Show the reviewable list (slug + title) rather than just the index text, so the
             # user can actually prune with /forget — memory shapes every future answer, and
@@ -42099,10 +42698,17 @@ class BabsScreen(Screen):
         self._apply_model(name)
 
     @staticmethod
-    def _babs_embed_model() -> str:
+    def _babs_embed_model(home=None) -> str:
         """The embedding model Babs' corpus uses — mirrors bb_config.EMBED_MODEL
-        WITHOUT importing babs: env BABS_EMBED_MODEL, else nomic-embed-text."""
-        return (os.getenv("BABS_EMBED_MODEL") or "").strip() or "nomic-embed-text"
+        WITHOUT importing babs. With the checkout (`home`): its babs.local.env,
+        which is what a `bb_index.py` launched from it will really embed with —
+        a box that picked another embedder there was shown "nomic-embed-text"
+        while its re-index used the other one. Without: env BABS_EMBED_MODEL,
+        else nomic-embed-text."""
+        cfg = _babs.engine_config(home)
+        if "BABS_EMBED_MODEL" in cfg["empty"]:
+            return "(none: BABS_EMBED_MODEL is set but empty)"   # what the job will get
+        return cfg["embed_model"] or _babs.ENGINE_DEFAULT_EMBED_MODEL
 
     def _goto_chat(self) -> None:
         try:
@@ -42123,9 +42729,10 @@ class BabsScreen(Screen):
         # A model change only NEEDS a re-embed if the EMBEDDING model changed,
         # but offer it (default No) whenever the model genuinely changed AND a
         # Babs corpus exists — so the user is reminded the corpus may need it.
-        if changed and self._resolve_babs_home() is not None:
+        home = self._resolve_babs_home() if changed else None
+        if home is not None:
             self.app.push_screen(
-                BabsReembedModal(name, self._babs_embed_model()),
+                BabsReembedModal(name, self._babs_embed_model(home)),
                 self._on_reembed_choice)
         else:
             self._goto_chat()
@@ -42148,7 +42755,7 @@ class BabsScreen(Screen):
         import pathlib
         home = self._resolve_babs_home()
         if home is None:
-            self.app.notify("Babs repo not found — can't re-ingest.",
+            self.app.notify(f"Can't re-ingest: {_babs_unavailable_reason()}.",
                             severity="warning")
             return
         if any(j.get("kind") == "reindex" and self._job_running(j)
@@ -42169,13 +42776,13 @@ class BabsScreen(Screen):
             proc = subprocess.Popen(
                 [py, "bb_index.py", "--reset"], cwd=str(home),
                 stdout=fh, stderr=fh, stdin=subprocess.DEVNULL,
-                start_new_session=True, env=os.environ.copy())
+                start_new_session=True, env=_babs.engine_env(home))
         except Exception as exc:
             _log.exception("BABS re-index launch failed")
             self.app.notify(f"Couldn't launch re-ingest: {exc}", severity="error")
             return
         self._jobs.insert(0, {"pid": proc.pid, "kind": "reindex",
-                              "label": f"re-embed corpus ({self._babs_embed_model()})",
+                              "label": f"re-embed corpus ({self._babs_embed_model(home)})",
                               "log": str(logf), "started": ts,
                               "started_mono": time.monotonic(),
                               "token": "bb_index.py", "running": True})
@@ -42284,17 +42891,23 @@ class BabsScreen(Screen):
 
     # ── paper-scraper tab (shells to the real Babs repo) ─────────────────────────
     def _resolve_babs_home(self):
+        """The checkout the Paper scraper, the re-embed and the corpus check use:
+        the one the Learn / recall paths resolve when there is one — so a paper
+        scraped here lands in the corpus recall reads — else any checkout that
+        can at least search (an older one; the tab says so)."""
         import pathlib
-        for cand in (os.getenv("SPLICECRAFT_BABS_HOME"), os.getenv("BABS_HOME"),
-                     _get_setting("babs_home", ""), os.path.expanduser("~/babs")):
+        home = _learn_resolve_babs_home()
+        if home is not None:
+            return home
+        for cand in _babs_home_candidates():
             if not cand:
                 continue
             try:
                 p = pathlib.Path(cand).expanduser()
                 if (p / "bb_snowball.py").is_file() and _babs_home_allowed(p):
                     return p
-            except OSError:
-                continue
+            except (OSError, RuntimeError, ValueError):
+                continue                 # RuntimeError: `~nosuchuser/babs` can't expand
         return None
 
     def _babs_python(self, home) -> str:
@@ -42308,24 +42921,24 @@ class BabsScreen(Screen):
 
     def _refresh_scrape_note(self) -> None:
         home = self._resolve_babs_home()
-        if home is None:
-            self._set_static(
-                "#babs-scrape-note",
-                "[yellow]Babs corpus tools not found.[/yellow] [dim]Clone "
-                "github.com/ATinyGreenCell/babs to ~/babs (or set "
-                "$SPLICECRAFT_BABS_HOME) to launch background paper searches "
-                "that grow Babs' knowledge corpus.[/dim]")
-            try:
-                self.query_one("#babs-scrape-go", Button).disabled = True
-            except NoMatches:
-                pass
-        else:
-            self._set_static("#babs-scrape-note",
-                             f"[dim]Babs home:[/dim] {_esc(str(home))}")
-            try:
-                self.query_one("#babs-scrape-go", Button).disabled = False
-            except NoMatches:
-                pass
+        # With nothing usable resolved, ask the SAME diagnosis the Learn tab asks: a
+        # directory that is a babs checkout but too old even to search was "not found
+        # ... clone" here and "out of date" one tab over.
+        status = _babs_engine_status(home)
+        note = _babs_engine_note_markup(status)
+        caps = status.get("capabilities") or {}
+        can_search = home is not None and bool(caps.get("search"))
+        if home is not None and not can_search:
+            note += ("\n[dim]Until it is updated, a paper search can't be run from "
+                     "here.[/dim]")
+        elif home is not None and not caps.get("search_oa"):
+            note += ("\n[dim]Until it is updated, a search here covers Europe PMC "
+                     "only.[/dim]")
+        self._set_static("#babs-scrape-note", note)
+        try:
+            self.query_one("#babs-scrape-go", Button).disabled = not can_search
+        except NoMatches:
+            pass
 
     @on(Button.Pressed, "#babs-scrape-go")
     @on(Input.Submitted, "#babs-scrapeq")
@@ -42339,25 +42952,23 @@ class BabsScreen(Screen):
         self._launch_scrape(topic)
 
     def _launch_scrape(self, topic: str) -> None:
-        import shlex
         import subprocess
         import pathlib
         home = self._resolve_babs_home()
         if home is None:
-            self.app.notify("Babs repo not found — see the note above.",
+            self.app.notify(f"Can't search: {_babs_unavailable_reason()}.",
                             severity="warning")
             return
         py = self._babs_python(home)
-        # argv-safe: the topic is shell-quoted into the bash chain; nothing the user
-        # types can break out (mirrors rag_bot._cmd_get's chain). Three INDEPENDENT
-        # steps, ';'-joined so one source being down can't block the others or the
-        # re-index: Europe PMC topical search (snowball, deep cursorMark paging) ; the
-        # query-capable open-access sources OpenAlex/CORE/CGSpace/DOAJ (bb_ingest
-        # --search) ; embed the newly-added chunks (bb_index). bb_ingest --search is
-        # what wires the new sources into the scrape — snowball alone is Europe-PMC-only.
-        chain = (f"{shlex.quote(py)} bb_snowball.py --search {shlex.quote(topic)} ; "
-                 f"{shlex.quote(py)} bb_ingest.py --search {shlex.quote(topic)} ; "
-                 f"{shlex.quote(py)} bb_index.py")
+        caps = _babs.engine_capabilities(home)
+        if not caps.get("search"):
+            # A bb_snowball.py from before it grew `--search`: every step of the chain
+            # would die on argparse in a log nobody reads. Enter in the search box still
+            # gets here with the button disabled, so refuse it by name.
+            why = _babs_engine_status(home).get("hint") or _babs_unavailable_reason()
+            self.app.notify(f"Can't search: {why}.", severity="warning")
+            return
+        chain = _babs_scrape_chain(py, topic, caps)
         ts = time.strftime("%Y%m%d-%H%M%S")
         logdir = home / "knowledge_base" / "jobs"
         try:
@@ -42370,11 +42981,14 @@ class BabsScreen(Screen):
             proc = subprocess.Popen(
                 ["bash", "-c", chain], cwd=str(home),
                 stdout=fh, stderr=fh, stdin=subprocess.DEVNULL,
-                start_new_session=True, env=os.environ.copy())
+                start_new_session=True, env=_babs.engine_env(home))
         except Exception as exc:
             _log.exception("BABS scrape launch failed")
             self.app.notify(f"Couldn't launch search: {exc}", severity="error")
             return
+        _log.info("BABS paper search launched: pid=%s sources=%s %s", proc.pid,
+                  "all" if caps.get("search_oa") else "europe-pmc-only (stale checkout)",
+                  _babs_engine_brief(home))
         self._jobs.insert(0, {"pid": proc.pid, "kind": "get-paper",
                               "label": topic[:60], "log": str(logf),
                               "started": ts, "started_mono": time.monotonic(),
@@ -42384,8 +42998,14 @@ class BabsScreen(Screen):
             self.query_one("#babs-scrapeq", Input).value = ""
         except NoMatches:
             pass
-        self.app.notify(f"Launched paper search (pid {proc.pid}) → {topic}",
-                        severity="information")
+        if caps.get("search_oa"):
+            self.app.notify(f"Launched paper search (pid {proc.pid}) → {topic}",
+                            severity="information")
+        else:
+            self.app.notify(
+                f"Launched paper search (pid {proc.pid}) → {topic} — Europe PMC only: "
+                f"this Babs checkout is out of date (see the note above).",
+                severity="warning")
         self._refresh_jobs_table()
         self._refresh_bars()
 
@@ -42574,14 +43194,15 @@ class BabsScreen(Screen):
         except NoMatches:
             go = None
         if home is None:
+            # A checkout that exists but predates Background Learning is NOT "not
+            # found": say what it lacks and how to update it, instead of telling
+            # the user to clone over the directory that holds their corpus.
             self._set_static("#babs-learn-note",
-                "[yellow]Babs corpus tools not found.[/yellow] [dim]Clone "
-                "github.com/ATinyGreenCell/babs to ~/babs (or set $SPLICECRAFT_BABS_HOME) to grow "
-                "topic corpora.[/dim]")
+                             _babs_engine_note_markup(_babs_engine_status(), update=False))
             if go is not None:
                 go.disabled = True
             return
-        note = f"[dim]Babs home:[/dim] {_esc(str(home))}"
+        note = _babs_engine_note_markup(_babs_engine_status(home), update=False)
         if not _get_setting("allow_online_lookups", False):
             note += ("\n[yellow]Online lookups are off.[/yellow] [dim]Enable Settings -> "
                      "'Allow Babs online database lookups' to let a session reach open "
@@ -42772,7 +43393,7 @@ class BabsScreen(Screen):
     @on(Button.Pressed, "#babs-index-library")
     def _on_index_library(self, _e=None) -> None:
         if _learn_resolve_babs_home() is None:
-            self.app.notify("Babs repo not found — run `splicecraft babs-setup` first.",
+            self.app.notify(f"Can't index: {_babs_unavailable_reason()}.",
                             severity="warning")
             return
         self.app.notify("Indexing your library — this stays on this machine.",
@@ -107120,22 +107741,353 @@ def _babs_home_allowed(p) -> bool:
     return not (rp == data or data in rp.parents)
 
 
+def _babs_home_candidates():
+    """Where a babs checkout is looked for, in order: $SPLICECRAFT_BABS_HOME, $BABS_HOME, the
+    babs_home setting, ~/babs. ONE list: the Paper scraper and the Learn / recall paths each
+    used to spell it out and then key on a different marker file."""
+    found = (os.getenv("SPLICECRAFT_BABS_HOME"), os.getenv("BABS_HOME"),
+             _get_setting("babs_home", ""), os.path.expanduser("~/babs"))
+    # Strings only: `babs_home` comes from a settings file a person can edit, and a number
+    # or a list there made every resolver below raise TypeError out of the BABS tab.
+    return tuple(c for c in found if isinstance(c, str) and c.strip())
+
+
 def _learn_resolve_babs_home():
     """The babs repo root: $SPLICECRAFT_BABS_HOME / $BABS_HOME / babs_home setting / ~/babs — the
     first that contains bb_learn.py. Standalone (not a BabsScreen method) so an agent-API learning
-    launch doesn't require the Babs tab to be open."""
+    launch doesn't require the Babs tab to be open.
+
+    None means "nothing here can run Learn / recall / memory" — which is NOT the same as "no
+    checkout": a checkout that predates bb_learn.py also lands here. Callers that have to tell
+    the user WHY ask `_babs_unavailable_reason()` instead of assuming the repo is absent."""
     import pathlib
-    for cand in (os.getenv("SPLICECRAFT_BABS_HOME"), os.getenv("BABS_HOME"),
-                 _get_setting("babs_home", ""), os.path.expanduser("~/babs")):
+    for cand in _babs_home_candidates():
         if not cand:
             continue
         try:
             p = pathlib.Path(cand).expanduser()
             if (p / "bb_learn.py").is_file() and _babs_home_allowed(p):
                 return p
-        except OSError:
-            continue
+        except (OSError, RuntimeError, ValueError):
+            continue                     # RuntimeError: `~nosuchuser/babs` can't expand
     return None
+
+
+# The babs repo's default branch (it is OUR repo — `_BABS_REPO_URL`). A checkout parked on
+# some other branch is the commonest way to end up with an engine that predates what this
+# SpliceCraft shells, and `git pull` there fixes nothing, so the advice has to name it.
+_BABS_DEFAULT_BRANCH = "main"
+
+
+def _babs_engine_diagnosis():
+    """WHY the Babs engine is or is not usable here: ``{state, home, missing, branch}``.
+
+    ``state`` is ``ok`` (a checkout that can do everything this SpliceCraft shells),
+    ``outdated`` (a checkout exists but lacks a script or a flag — ``missing`` lists them
+    as the user would type them) or ``missing`` (no checkout at any candidate location).
+
+    The resolvers answer "can I run X"; this answers "why not". Before it existed a stale
+    checkout was reported as "Babs corpus tools not found. Clone ... to ~/babs" by a user
+    whose ~/babs was right there, and the Paper scraper — which keys on an older marker —
+    launched against the same checkout and died on argparse half-way through its job
+    (field report 2026-12-20). Never raises."""
+    import pathlib
+    for cand in _babs_home_candidates():
+        if not cand:
+            continue
+        try:
+            p = pathlib.Path(cand).expanduser()
+            if _babs.is_engine_checkout(p) and _babs_home_allowed(p):
+                missing = _babs.engine_missing(p)
+                return {"state": "outdated" if missing else "ok", "home": p,
+                        "missing": missing, "branch": _babs.engine_branch(p)}
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return {"state": "missing", "home": None, "missing": [], "branch": None}
+
+
+_BABS_NOT_FOUND_TEXT = (
+    "Babs repo not found - run `splicecraft babs-setup`, or clone "
+    "github.com/ATinyGreenCell/babs to ~/babs (or set $SPLICECRAFT_BABS_HOME)")
+
+
+def _babs_path_forms(home, *, scrub=False):
+    """``(shown, quoted)``: how to SHOW a checkout's path, and how to write it inside a
+    command the reader will paste.
+
+    ``scrub`` (agent responses) hides the user's home directory — and does it HERE, on the
+    path, never afterwards on the finished sentence. Scrubbing the sentence turned
+    ``cd '/home/u/my babs'`` into ``cd '~/my babs'``, where the quoted tilde no longer
+    expands, and the scrubber's catch-all for other accounts rewrote
+    ``/home/labshare/babs`` to ``~/babs`` — a different directory, in text documented as
+    "the exact command". A path outside the user's own home is given as it is: a command
+    that names the wrong directory is worse than one that names a real one."""
+    import shlex
+    text = str(home or "")
+    if scrub:
+        try:
+            mine = str(Path.home()).rstrip("/\\")
+        except (RuntimeError, OSError):
+            mine = ""
+        if mine and (text == mine or text.startswith(mine + os.sep)):
+            rest = text[len(mine):]                # "" or "/babs"
+            if re.fullmatch(r"[A-Za-z0-9_@%+=:,./-]*", rest):
+                return "~" + rest, "~" + rest      # a bare tilde expands
+            return "~" + rest, '"$HOME"' + shlex.quote(rest)
+    return text, shlex.quote(text)
+
+
+def _babs_outdated_parts(diag, *, scrub=False):
+    """``(what_is_wrong, how_to_fix)`` for an out-of-date checkout, without naming where it
+    is — the BABS tab prints the path on the line above. A checkout on a side branch gets
+    different advice: pulling a side branch changes nothing, and babs-setup deliberately
+    never switches branches or stashes for the user.
+
+    Every `splicecraft babs-setup` it prints carries ``--dir <this checkout>``. Without it
+    the command acts on wherever the PASTING shell's environment points — and for a
+    checkout found through the babs_home setting, or by an agent whose shell lacks the
+    variable, that is ~/babs: it cloned a second engine there and called it ready, with
+    the stale one still stale."""
+    lacks = ", ".join(str(m) for m in (diag.get("missing") or [])[:8]) or "engine scripts"
+    branch = diag.get("branch")
+    _shown, quoted = _babs_path_forms(diag.get("home"), scrub=scrub)
+    if branch and branch != _BABS_DEFAULT_BRANCH:
+        return (f"is on branch '{branch}' and lacks what this SpliceCraft runs ({lacks})",
+                f"Switch it to {_BABS_DEFAULT_BRANCH} and update: cd {quoted} && git checkout "
+                f"{_BABS_DEFAULT_BRANCH} && git pull (commit or stash local edits first), then "
+                f"`splicecraft babs-setup --dir {quoted}`")
+    return (f"is out of date - it lacks what this SpliceCraft runs ({lacks})",
+            f"Update it with `splicecraft babs-setup --update --dir {quoted}` (or `git pull` "
+            f"in {quoted})")
+
+
+def _babs_outdated_text(diag, *, scrub=False):
+    """The out-of-date SENTENCE for a diagnosis: where the checkout is, what it lacks and
+    the exact way to fix it."""
+    what, fix = _babs_outdated_parts(diag, scrub=scrub)
+    shown, _quoted = _babs_path_forms(diag.get("home"), scrub=scrub)
+    return f"the Babs checkout at {shown} {what}. {fix}"
+
+
+def _babs_unavailable_reason(*, scrub=False):
+    """ONE sentence for "the Babs engine can't do that here", telling a checkout that is
+    MISSING apart from one that is merely OUT OF DATE — the two need opposite fixes (clone
+    vs. update), and reporting the second as the first sends the user to clone over a
+    directory that already holds their corpus. ``scrub`` swaps the home directory for ``~``
+    (agent responses). Never raises."""
+    try:
+        diag = _babs_engine_diagnosis()
+    except Exception:      # a broken setting must not turn an error message into a crash
+        return _BABS_NOT_FOUND_TEXT
+    if diag["state"] != "outdated":
+        return _BABS_NOT_FOUND_TEXT
+    return _babs_outdated_text(diag, scrub=scrub)
+
+
+def _babs_human_when(iso):
+    """A babs UTC stamp as the app's universal local "DEC 20 2026 03:33" ('' if unreadable)."""
+    dt = _babs._parse_utc(iso)
+    if dt is None:
+        return ""
+    try:
+        return _history_human_dt(dt.astimezone().strftime("%Y-%m-%dT%H:%M"))
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def _babs_engine_status(home=None):
+    """Everything about the Babs engine in one READ-ONLY dict: where the checkout is and
+    whether it is current, what a job launched from it will run on, and whether the corpus
+    is still updating. Feeds the BABS tab's notes, `babs-status` and `babs-setup`'s verdict,
+    so the three cannot disagree. Files only — no subprocess, no network. Never raises.
+
+    ``home`` describes that checkout as it stands; omitted, the checkout the Learn / recall
+    paths use, else whatever checkout exists (which is then, by construction, out of date)."""
+    import pathlib
+    passed_over = None
+    if home is None:
+        usable = _learn_resolve_babs_home()
+        first = _babs_engine_diagnosis()
+        if usable is None:
+            home = first["home"]
+        else:
+            home = usable
+            # The resolver takes the first candidate that can run Learn, so an out-of-date
+            # checkout listed AHEAD of it — the one $SPLICECRAFT_BABS_HOME names, say —
+            # is skipped without a word, and the user's own setting looks ignored.
+            try:
+                if (first["home"] is not None and first["state"] == "outdated"
+                        and pathlib.Path(first["home"]).resolve()
+                        != pathlib.Path(usable).resolve()):
+                    passed_over = {"home": str(first["home"]),
+                                   "missing": list(first["missing"])}
+            except (OSError, RuntimeError, ValueError):
+                passed_over = None
+    if home is None:
+        # The SAME keys as every other state: a client that reads
+        # `status["capabilities"]["learn"]` must get False here, not a KeyError.
+        return {"state": "missing", "ready": False, "home": None, "branch": None,
+                "missing": [], "default_branch": _BABS_DEFAULT_BRANCH, "venv": False,
+                "capabilities": {key: False for key, *_rest in _babs.ENGINE_REQUIREMENTS},
+                "config": None, "update": None, "passed_over": None,
+                "hint": _BABS_NOT_FOUND_TEXT}
+    home = pathlib.Path(home)
+    caps = _babs.engine_capabilities(home)
+    lacks = _babs.engine_missing(home, caps)
+    diag = {"state": "outdated" if lacks else "ok", "home": home, "missing": lacks,
+            "branch": _babs.engine_branch(home)}
+    try:
+        # The SAME test `_learn_babs_python` makes: with no venv a job is started with
+        # SpliceCraft's own interpreter, which has none of babs' packages.
+        venv = (home / "venv" / "bin" / "python").is_file()
+    except OSError:
+        venv = False
+    out = {"state": diag["state"], "ready": bool(venv and not lacks),
+           "home": str(home), "branch": diag["branch"],
+           "missing": lacks, "default_branch": _BABS_DEFAULT_BRANCH, "venv": venv,
+           "capabilities": caps,
+           "config": _babs.engine_config(home),
+           "update": _babs.engine_update_state(home),
+           "passed_over": passed_over}
+    if lacks:
+        out["hint"] = _babs_outdated_text(diag)
+        out["problem"], out["fix"] = _babs_outdated_parts(diag)
+    return out
+
+
+def _babs_update_markup(update):
+    """One Rich-markup line on whether the corpus is still growing. A corpus that stopped
+    updating used to look exactly like one that was current: the nightly timer can be
+    switched off, or a run can fail, and nothing in SpliceCraft said so (a 61-day stall went
+    unnoticed until someone read health.json by hand). Every not-fine case names its fix."""
+    timer = update.get("timer")
+    off = {"disabled": " The nightly timer is switched off - turn it on with: "
+                       "systemctl --user enable --now babs-update.timer",
+           "not-installed": " No nightly timer is installed - `splicecraft babs-setup` "
+                            "sets one up where systemd runs a user session.",
+           "enabled": " The nightly timer is on, so read knowledge_base/update.log in the "
+                      "checkout.",
+           }.get(timer, " SpliceCraft can't see what schedules it on this system - see "
+                        "the Babs README (update.sh).")
+    status = update.get("status")
+    finished = _babs_human_when(update.get("last_finish"))
+    if status == "failed":
+        when = _babs_human_when(update.get("last_fail"))
+        return (f"[red]The last corpus update FAILED[/red]"
+                f"[dim]{' (' + _esc(when) + ')' if when else ''} - see "
+                f"knowledge_base/update.log in the checkout.[/dim]")
+    if status == "running":
+        when = _babs_human_when(update.get("last_start"))
+        if update.get("hung"):
+            return (f"[yellow]A corpus update has been 'running' since {_esc(when or '?')}"
+                    f"[/yellow] [dim]- it has most likely hung.[/dim]")
+        return (f"[dim]Corpus update: running now"
+                f"{' (started ' + _esc(when) + ')' if when else ''}.[/dim]")
+    if not finished:
+        if timer == "enabled":
+            return ("[dim]Corpus update: none recorded yet - the nightly timer is on, so "
+                    "the first run is due.[/dim]")
+        return f"[yellow]The corpus has never been updated.[/yellow][dim]{_esc(off)}[/dim]"
+    if update.get("stale"):
+        days = int(update.get("age_days") or 0)
+        return (f"[yellow]No corpus update in {days} day{'s' if days != 1 else ''}[/yellow] "
+                f"[dim](last {_esc(finished)}).{_esc(off)}[/dim]")
+    kept = update.get("accepted")
+    tail = "" if kept is None else f" - kept {kept} new paper{'s' if kept != 1 else ''}"
+    sched = {"enabled": " [dim]- nightly timer on[/dim]",
+             "disabled": " [yellow]- nightly timer is OFF[/yellow]",
+             "not-installed": " [yellow]- no nightly timer installed[/yellow]"}.get(timer, "")
+    return f"[dim]Corpus update:[/dim] last ran {_esc(finished)}[dim]{tail}[/dim]{sched}"
+
+
+def _babs_engine_note_markup(status, *, update=True):
+    """The BABS tab's engine summary as Rich markup: where the checkout is, whether it is
+    current, what a launched job will run on, and (``update``) whether the corpus is still
+    growing. Pure — it formats a `_babs_engine_status()` dict, so every wording is testable
+    without a screen."""
+    if not status.get("home"):
+        return ("[yellow]Babs corpus tools not found.[/yellow] [dim]Run "
+                "[b]splicecraft babs-setup[/b], or clone github.com/ATinyGreenCell/babs "
+                "to ~/babs (or set $SPLICECRAFT_BABS_HOME).[/dim]")
+    lines = [f"[dim]Babs home:[/dim] {_esc(status['home'])}"]
+    skipped = status.get("passed_over")
+    if skipped:
+        lacks = ", ".join(str(m) for m in (skipped.get("missing") or [])[:4])
+        lines.append(f"[dim]Not using {_esc(str(skipped.get('home')))}, which is listed "
+                     f"first: it is out of date (lacks {_esc(lacks)}).[/dim]")
+    if status.get("state") == "outdated":
+        lines.append(f"[yellow]This checkout {_esc(str(status.get('problem') or 'is out of date'))}."
+                     f"[/yellow] [dim]{_esc(str(status.get('fix') or ''))}[/dim]")
+    if status.get("venv") is False:
+        lines.append("[yellow]This checkout has no venv yet.[/yellow] [dim]Run "
+                     "[b]splicecraft babs-setup[/b] - until its bootstrap has run, a job "
+                     "starts with SpliceCraft's own Python and fails on babs' packages.[/dim]")
+    cfg = status.get("config") or {}
+    if cfg:
+        srcs = sorted({s for s in (cfg.get("sources") or {}).values() if s != "default"})
+        origin = " + ".join(srcs) if srcs else "babs' built-in defaults"
+        lines.append(
+            f"[dim]Jobs run on:[/dim] chat [b]{_esc(str(cfg.get('chat_model') or '(none)'))}[/b] "
+            f"[dim]·[/dim] embed {_esc(str(cfg.get('embed_model') or '(none)'))} [dim]· Ollama "
+            f"{_esc(str(cfg.get('ollama_host', '?')))} ({_esc(origin)})[/dim]")
+        for key in cfg.get("empty") or []:
+            lines.append(
+                f"[yellow]{_esc(str(key))} is set but empty.[/yellow] [dim]Babs does not fall "
+                f"back to its default for an empty value, so a job that needs that model "
+                f"will fail - give it a model name, or remove the line.[/dim]")
+        problems = [str(p) for p in (cfg.get("problems") or [])]
+        # Per-line notes start "line N"; anything else is about the file as a whole
+        # (unreadable, not text, too large) — then NOTHING in it is in effect, which
+        # "1 line not applied" would badly understate.
+        for note in [p for p in problems if not p.startswith("line ")][:1]:
+            lines.append(
+                f"[yellow]{_esc(_babs.ENGINE_ENV_FILE)} {_esc(note)}.[/yellow] [dim]None of "
+                f"its settings are in effect for jobs started here.[/dim]")
+        problems = [p for p in problems if p.startswith("line ")]
+        if problems:
+            more = f" (+{len(problems) - 2} more)" if len(problems) > 2 else ""
+            lines.append(
+                f"[yellow]{len(problems)} line{'s' if len(problems) != 1 else ''} of "
+                f"{_esc(_babs.ENGINE_ENV_FILE)} not applied:[/yellow] "
+                f"[dim]{_esc('; '.join(problems[:2]))}{more}[/dim]")
+    if update and status.get("update"):
+        lines.append(_babs_update_markup(status["update"]))
+    return "\n".join(lines)
+
+
+def _babs_engine_brief(home):
+    """`chat=… embed=… ollama=…` for the log line of a launch — which model a job was
+    started on is the first question when one fails, and it used to be unanswerable."""
+    cfg = _babs.engine_config(home)
+    return (f"chat={cfg['chat_model']} embed={cfg['embed_model']} "
+            f"ollama={cfg['ollama_host']}")
+
+
+def _babs_scrape_chain(py, topic, caps):
+    """The Paper scraper's shell chain. argv-safe: the topic is shell-quoted, so nothing the
+    user types can break out (mirrors rag_bot._cmd_get's chain). Three INDEPENDENT steps,
+    ';'-joined so one source being down can't block the others or the re-index: Europe PMC
+    topical search (snowball, deep cursorMark paging) ; the query-capable open-access
+    sources OpenAlex/CORE/CGSpace/DOAJ (bb_ingest --search) ; embed the newly-added chunks
+    (bb_index). bb_ingest --search is what wires the newer sources into the scrape —
+    snowball alone is Europe-PMC-only.
+
+    A checkout that predates `bb_ingest.py --search` gets that step SKIPPED WITH A LINE IN
+    THE JOB LOG saying so, rather than run: it used to die on "unrecognized arguments:
+    --search" in a log nobody was reading, and the search looked like it had covered every
+    source when it had covered one."""
+    import shlex
+    q = shlex.quote
+    steps = [f"{q(py)} bb_snowball.py --search {q(topic)}"]
+    if caps.get("search_oa"):
+        steps.append(f"{q(py)} bb_ingest.py --search {q(topic)}")
+    else:
+        steps.append("echo " + q(
+            "[splicecraft] skipped the OpenAlex / CORE / CGSpace / DOAJ search: this Babs "
+            "checkout has no `bb_ingest.py --search`. Update it (splicecraft babs-setup "
+            "--update) to search every source."))
+    steps.append(f"{q(py)} bb_index.py")
+    return " ; ".join(steps)
 
 
 def _learn_babs_python(home):
@@ -107189,7 +108141,7 @@ def _launch_learning_session(topic, max_docs=None, max_minutes=None):
     import pathlib
     home = _learn_resolve_babs_home()
     if home is None:
-        raise RuntimeError("Babs repo not found")
+        raise RuntimeError(_babs_unavailable_reason())
     topic = (topic or "").strip()[:200]   # defense-in-depth: the agent path caps at 200, but the UI
     slug = _learn_slug(topic)             # passes the raw field — keep every launched arg bounded
     py = _learn_babs_python(home)
@@ -107216,12 +108168,17 @@ def _launch_learning_session(topic, max_docs=None, max_minutes=None):
     logf = logdir / f"sc-learn-{slug}-{ts}.log"
     fh = open(logf, "ab")
     try:
+        # The engine's own environment (its babs.local.env): bb_learn calls the CHAT model
+        # to write the session's anchor and to adjudicate drift, so on a box whose chosen
+        # model is not bb_config's default a bare os.environ meant a 404 before the first
+        # paper. The inline BABS_PACK=<slug> on the index step still wins over it.
         proc = subprocess.Popen(
             ["bash", "-c", " ".join(parts)], cwd=str(home),
             stdout=fh, stderr=fh, stdin=subprocess.DEVNULL,
-            start_new_session=True, env=os.environ.copy())
+            start_new_session=True, env=_babs.engine_env(home))
     finally:
         fh.close()   # the child dup'd the fd; the parent doesn't need its copy
+    _log.info("BABS learn launched: slug=%s pid=%s %s", slug, proc.pid, _babs_engine_brief(home))
     return {"slug": slug, "session_dir": str(_learn_session_dir(home, slug)),
             "pid": proc.pid, "log": str(logf), "topic": topic}
 
@@ -107449,8 +108406,8 @@ def _index_library_pack(home):
     pack is REBUILT each time: without it a renamed or deleted plasmid would linger in the
     vector store as a ghost the user can still be told about. Returns the pid, or None."""
     import subprocess
-    env = os.environ.copy()
-    env["BABS_PACK"] = _LIBRARY_PACK
+    env = _babs.engine_env(home)          # the engine's embedder / Ollama host ...
+    env["BABS_PACK"] = _LIBRARY_PACK      # ... and OUR pack on top, so it always wins
     logdir = home / "knowledge_base" / "jobs"
     try:
         logdir.mkdir(parents=True, exist_ok=True)
@@ -107485,9 +108442,8 @@ def _babs_ingest_url(url, title=""):
     Returns the engine's result dict, plus ``indexed`` — never raises."""
     import subprocess
     home = _learn_resolve_babs_home()
-    if home is None:
-        return {"ok": False, "reason": "Babs repo not found - clone "
-                "github.com/ATinyGreenCell/babs to ~/babs or set $SPLICECRAFT_BABS_HOME"}
+    if home is None or _babs_engine_lacks("ingest_url"):
+        return {"ok": False, "reason": _babs_unavailable_reason(), "unavailable": True}
     url = (url or "").strip()
     if not url:
         return {"ok": False, "reason": "no url"}
@@ -107500,7 +108456,7 @@ def _babs_ingest_url(url, title=""):
         argv += ["--title", title[:200]]
     try:
         r = subprocess.run(argv, cwd=str(home), capture_output=True, text=True,
-                           timeout=_INGEST_TIMEOUT, env=os.environ.copy())
+                           timeout=_INGEST_TIMEOUT, env=_babs.engine_env(home))
     except subprocess.TimeoutExpired:
         return {"ok": False, "reason": "the page took too long to fetch"}
     except (OSError, subprocess.SubprocessError) as exc:
@@ -107646,7 +108602,7 @@ def _learn_reindex_main(home):
     try:
         proc = subprocess.Popen([py, "bb_index.py"], cwd=str(home), stdout=fh, stderr=fh,
                                 stdin=subprocess.DEVNULL, start_new_session=True,
-                                env=os.environ.copy())
+                                env=_babs.engine_env(home))
     except (OSError, ValueError):
         return None
     finally:
@@ -107748,7 +108704,8 @@ def _babs_remember(text, title="", source="chat"):
     if title:
         argv.append(f"--title={title[:120]}")
     try:
-        r = subprocess.run(argv, cwd=str(home), capture_output=True, text=True, timeout=30)
+        r = subprocess.run(argv, cwd=str(home), capture_output=True, text=True, timeout=30,
+                           env=_babs.engine_env(home))
     except (OSError, subprocess.SubprocessError):
         return None
     if r.returncode != 0 or not (r.stdout or "").strip():
@@ -107770,7 +108727,8 @@ def _babs_memory_list():
     import subprocess
     try:
         r = subprocess.run([_learn_babs_python(home), "bb_memory.py", "list"],
-                           cwd=str(home), capture_output=True, text=True, timeout=30)
+                           cwd=str(home), capture_output=True, text=True, timeout=30,
+                           env=_babs.engine_env(home))
     except (OSError, subprocess.SubprocessError):
         return []
     if r.returncode != 0:
@@ -107795,7 +108753,8 @@ def _babs_memory_forget(slug):
     import subprocess
     try:
         r = subprocess.run([_learn_babs_python(home), "bb_memory.py", "forget", slug],
-                           cwd=str(home), capture_output=True, text=True, timeout=30)
+                           cwd=str(home), capture_output=True, text=True, timeout=30,
+                           env=_babs.engine_env(home))
     except (OSError, subprocess.SubprocessError):
         return False
     return r.returncode == 0 and "removed" in (r.stdout or "").lower()
@@ -107850,7 +108809,11 @@ def _recall_one_pack(home, query, pack, k, web, cancel=None):
     immediate stop: a cold pack builds its BM25 cache on first query and can legitimately take
     seconds, which is far too long to leave Stop unresponsive."""
     import subprocess
-    env = os.environ.copy()
+    # The engine's own environment FIRST — retrieval embeds the query, and a query
+    # embedded with a different model (or against a different Ollama) than the one that
+    # built the index returns nearest neighbours in the wrong space: plausible, cited and
+    # wrong. Then the pack on top, set or cleared, so it wins over both.
+    env = _babs.engine_env(home)
     if pack:
         env["BABS_PACK"] = pack
     else:
@@ -107928,10 +108891,9 @@ def _babs_recall(query, *, k=6, web=False, packs=None, cancel=None):
     Returns ``{passages, count, packs_searched, errors}``; ``passages`` carry their source
     pack so the UI and the model can say WHERE a fact came from. Never raises."""
     home = _learn_resolve_babs_home()
-    if home is None:
+    if home is None or _babs_engine_lacks("recall"):
         return {"passages": [], "count": 0, "packs_searched": [],
-                "errors": ["Babs corpus repo not found - clone github.com/ATinyGreenCell/babs "
-                           "to ~/babs or set $SPLICECRAFT_BABS_HOME"]}
+                "errors": [_babs_unavailable_reason()]}
     query = (query or "").strip()
     if not query:
         return {"passages": [], "count": 0, "packs_searched": [], "errors": ["empty query"]}
@@ -108137,6 +109099,38 @@ def _recall_block(result, *, header="Retrieved from Babs' knowledge corpus"):
     return "\n\n".join(out)
 
 
+def _babs_engine_lacks(need=None) -> bool:
+    """True when no checkout here can do ``need`` (an `ENGINE_REQUIREMENTS` key; None = be
+    there at all, with Background Learning).
+
+    The resolver only asks for bb_learn.py, and the engine grew its other scripts and flags
+    at different times: a checkout from between those dates has bb_learn.py and
+    bb_memory.py but no `rag_bot.py --retrieve` and no `--ingest-url`. It passed the gate,
+    and recall then failed inside the engine with a generic "recall failed" while
+    babs-status, asked about the same checkout, said exactly what it lacked. Each launch
+    is gated on what IT needs."""
+    home = _learn_resolve_babs_home()
+    if home is None:
+        return True
+    if need is None:
+        return False
+    # Refuse exactly where the DIAGNOSIS can say why. Both key on the same markers
+    # (every real checkout has bb_config.py — each engine script imports it), so a
+    # refusal here always comes with "out of date, lacks X", never with "repo not
+    # found" for a directory the resolver has just resolved.
+    return (_babs.is_engine_checkout(home)
+            and not _babs.engine_capabilities(home).get(need, False))
+
+
+def _babs_unavailable_response():
+    """The uniform 400 of a babs-backed endpoint with no usable engine. It says WHICH of the
+    two it is — no checkout, or one that is out of date — because they need opposite fixes
+    and an agent told "repo not found" about a directory that exists will go and clone over
+    it. Home directory scrubbed to ``~``, as in every other agent error."""
+    return ({"error": _babs_unavailable_reason(scrub=True)
+             + ". Call babs-status for where the checkout is and what it lacks."}, 400)
+
+
 def _learn_online_refusal():
     """None when online lookups are armed, else the uniform 403 (an autonomous agent cannot
     self-arm: allow_online_lookups is human-only, not in the agent settings allowlist)."""
@@ -108177,8 +109171,7 @@ def _h_learn_start(app, payload):
     max_minutes = max(1, min(max_minutes, _LEARN_MAX_MINUTES_CAP))
     home = _learn_resolve_babs_home()
     if home is None:
-        return ({"error": "Babs corpus repo not found - clone github.com/ATinyGreenCell/babs "
-                 "to ~/babs or set $SPLICECRAFT_BABS_HOME"}, 400)
+        return _babs_unavailable_response()
     if _learn_session_running(home, _learn_slug(topic)):
         return ({"error": f"a learning session for this topic ({_learn_slug(topic)}) is already "
                  "running — poll learn-status or wait for it to finish",
@@ -108188,9 +109181,17 @@ def _h_learn_start(app, payload):
     except Exception as exc:
         _log.exception("learn-start launch failed")
         return ({"error": f"could not launch learning session: {_scrub_path(str(exc))}"}, 500)
-    return {"ok": True, "slug": info["slug"], "topic": topic,
-            "max_docs": max_docs, "max_minutes": max_minutes,
-            "note": "learning session launched - poll learn-status with this slug for progress"}
+    out = {"ok": True, "slug": info["slug"], "topic": topic,
+           "max_docs": max_docs, "max_minutes": max_minutes,
+           "note": "learning session launched - poll learn-status with this slug for progress"}
+    if not _babs_engine_status(home).get("venv"):
+        # It WAS launched (a checkout whose packages live in this Python is a real setup),
+        # so this is a warning, not a refusal — but "ok" alone hid the likeliest outcome.
+        out["warning"] = ("this Babs checkout has no venv, so the session was started with "
+                          "SpliceCraft's own Python and will fail on its first import unless "
+                          "Babs' packages are installed there - `splicecraft babs-setup` "
+                          "builds the venv. babs-status reports this as ready: false")
+    return out
 
 
 @_agent_endpoint("learn-status")
@@ -108203,7 +109204,7 @@ def _h_learn_status(app, payload):
         return ({"error": "missing or invalid 'slug' (expected 'learn_...')"}, 400)
     home = _learn_resolve_babs_home()
     if home is None:
-        return ({"error": "Babs corpus repo not found"}, 400)
+        return _babs_unavailable_response()
     sess = _learn_session_dir(home, slug)
     prog = _learn_read_json_safe(sess / "progress.json")
     if prog is not None:
@@ -108228,7 +109229,7 @@ def _h_learn_results(app, payload):
     limit = max(1, min(limit, _LEARN_RESULTS_CAP))
     home = _learn_resolve_babs_home()
     if home is None:
-        return ({"error": "Babs corpus repo not found"}, 400)
+        return _babs_unavailable_response()
     docs = _learn_kept_docs(home, slug, limit)
     return {"slug": slug, "count": len(docs), "results": docs}
 
@@ -108239,8 +109240,58 @@ def _h_learn_list(app, payload):
     Read-only."""
     home = _learn_resolve_babs_home()
     if home is None:
-        return ({"error": "Babs corpus repo not found"}, 400)
+        return _babs_unavailable_response()
     return {"sessions": _learn_list_sessions(home)}
+
+
+@_agent_endpoint("babs-status")
+def _h_babs_status(app, payload):
+    """Is the Babs research engine installed, up to date, and still growing its corpus?
+    Body: ``{}``. Read-only - reads files in the babs checkout; starts and sends nothing.
+
+    Returns ``{state, ready, home, branch, default_branch, missing, hint?, venv,
+    capabilities, config, update, passed_over}``:
+
+    * ``state`` - ``ok``, ``outdated`` (a checkout exists but lacks a script or flag this
+      SpliceCraft runs; ``missing`` lists them and ``hint`` is the exact fix) or ``missing``
+      (no checkout: every capability is false and ``config`` / ``update`` are null).
+      Every other babs-backed endpoint 400s in the last two; this is the one that says
+      why. ``branch`` vs ``default_branch`` tells a checkout parked on a side branch,
+      which ``git pull`` alone will not bring up to date.
+    * ``ready`` - true only when ``state`` is ``ok`` AND the checkout has its ``venv``
+      (without one a launched job starts with SpliceCraft's Python and fails on babs'
+      packages - `splicecraft babs-setup` builds it).
+    * ``capabilities`` - one bool per thing SpliceCraft shells (``search``, ``search_oa``,
+      ``index``, ``learn``, ``recall``, ``memory``, ``ingest_url``).
+    * ``config`` - what a job launched now will run on: ``chat_model``, ``embed_model``,
+      ``ollama_host``, each with its source (the checkout's ``babs.local.env``, the
+      ``environment`` or babs' ``default``); ``problems`` - lines of that file that could
+      not be applied (line numbers and key names only, never a value); and ``empty`` - a
+      model variable that is set to nothing, which babs does NOT replace with its default
+      (the job would run a model named "" and fail).
+    * ``passed_over`` - null, or ``{home, missing}`` for an OUT-OF-DATE checkout listed
+      ahead of the one in use ($SPLICECRAFT_BABS_HOME, $BABS_HOME, the babs_home setting,
+      ~/babs — the first that can run Learn wins, so an older one named first is skipped).
+    * ``update`` - the nightly corpus self-update: ``status`` (``ok`` / ``failed`` /
+      ``running`` / null if it never ran), ``last_finish``, ``age_days``, ``stale``
+      (no successful run in over 2 days), ``hung``, ``accepted`` (papers the last run
+      kept) and ``timer`` (``enabled`` / ``disabled`` / ``not-installed`` / ``unknown``).
+      A corpus can stop growing without any other endpoint failing; this is where it
+      shows."""
+    status = dict(_babs_engine_status())
+    status.pop("problem", None)          # the UI's split of `hint`; one field is enough here
+    status.pop("fix", None)
+    if status.get("home"):
+        if status.get("state") == "outdated":
+            status["hint"] = _babs_outdated_text(
+                {"home": status["home"], "missing": status["missing"],
+                 "branch": status["branch"]}, scrub=True)
+        status["home"] = _babs_path_forms(status["home"], scrub=True)[0]
+    if status.get("passed_over"):
+        status["passed_over"] = dict(
+            status["passed_over"],
+            home=_babs_path_forms(status["passed_over"]["home"], scrub=True)[0])
+    return status
 
 
 @_agent_endpoint("index-library", write=True)
@@ -108258,8 +109309,7 @@ def _h_index_library(app, payload):
     ever READS)."""
     home = _learn_resolve_babs_home()
     if home is None:
-        return ({"error": "Babs repo not found - clone github.com/ATinyGreenCell/babs to "
-                 "~/babs or set $SPLICECRAFT_BABS_HOME"}, 400)
+        return _babs_unavailable_response()
     try:
         stats = _write_library_pack(home)
     except RuntimeError as exc:
@@ -108298,13 +109348,15 @@ def _h_ingest_url(app, payload):
         return ({"error": "'title' must be a string"}, 400)
     res = _babs_ingest_url(url.strip(), (title or "").strip())
     if not res.get("ok"):
+        if res.get("unavailable"):                 # no engine, or one that cannot ingest
+            return _babs_unavailable_response()
         reason = str(res.get("reason") or "ingest failed")
         # A duplicate is not an error the caller should retry — report it as a benign no-op.
         if res.get("duplicate"):
             return {"ok": False, "duplicate": True, "doc_id": res.get("doc_id"),
                     "note": "already in the corpus - nothing to do"}
         status = 502 if res.get("transient") else 400
-        return ({"error": reason}, status)
+        return ({"error": _scrub_path(reason)}, status)
     return {"ok": True, "doc_id": res.get("doc_id"), "title": res.get("title"),
             "url": res.get("url"), "license": res.get("license"),
             "chunks": res.get("chunks"), "indexed": res.get("indexed"),
@@ -108338,9 +109390,8 @@ def _h_remember_fact(app, payload):
     title = payload.get("title")
     if title is not None and not isinstance(title, str):
         return ({"error": "'title' must be a string"}, 400)
-    if _learn_resolve_babs_home() is None:
-        return ({"error": "Babs repo not found - clone github.com/ATinyGreenCell/babs to "
-                 "~/babs or set $SPLICECRAFT_BABS_HOME"}, 400)
+    if _babs_engine_lacks("memory"):
+        return _babs_unavailable_response()
     slug = _babs_remember(fact, (title or "").strip(), source="babs")
     if not slug:
         return ({"error": "the memory store refused the write - see the Babs repo logs"}, 500)
@@ -108352,8 +109403,8 @@ def _h_remember_fact(app, payload):
 def _h_memory_list(app, payload):
     """Everything in Babs' persistent memory: ``[{slug, title}]``. Use it to check what she
     already knows before saving a duplicate, and to get the slug for memory-forget. Read-only."""
-    if _learn_resolve_babs_home() is None:
-        return ({"error": "Babs repo not found"}, 400)
+    if _babs_engine_lacks("memory"):
+        return _babs_unavailable_response()
     mem = _babs_memory_list()
     return {"memories": mem, "count": len(mem)}
 
@@ -108367,8 +109418,8 @@ def _h_memory_forget(app, payload):
     slug = payload.get("slug")
     if not isinstance(slug, str) or not slug.strip():
         return ({"error": "missing or non-string 'slug'"}, 400)
-    if _learn_resolve_babs_home() is None:
-        return ({"error": "Babs repo not found"}, 400)
+    if _babs_engine_lacks("memory"):
+        return _babs_unavailable_response()
     if not _babs_memory_forget(slug):
         return ({"error": f"no such memory {slug.strip()!r} (call memory-list for the slugs)"}, 404)
     return {"ok": True, "slug": slug.strip(), "note": "forgotten"}
@@ -108437,7 +109488,7 @@ def _h_learn_merge(app, payload):
         return ({"error": "missing or invalid 'slug' (expected 'learn_...')"}, 400)
     home = _learn_resolve_babs_home()
     if home is None:
-        return ({"error": "Babs corpus repo not found"}, 400)
+        return _babs_unavailable_response()
     if _learn_session_running(home, slug):
         return ({"error": f"session {slug} is still running - stop it or wait for it to "
                  "finish, then merge"}, 409)
@@ -108482,9 +109533,15 @@ def _h_recall_knowledge(app, payload):
         if refusal:
             return refusal
     packs = payload.get("packs")
+    if packs is not None and (not isinstance(packs, list)
+                              or not all(isinstance(p, str) for p in packs)):
+        return ({"error": "'packs' must be a list of pack-name strings"}, 400)
+    # Can the engine recall at all? Asked BEFORE the pack names are judged: on a checkout
+    # that cannot, "unknown pack ... call learn-list" sent the caller to an endpoint that
+    # fails for the same reason.
+    if _babs_engine_lacks("recall"):
+        return _babs_unavailable_response()
     if packs is not None:
-        if not isinstance(packs, list) or not all(isinstance(p, str) for p in packs):
-            return ({"error": "'packs' must be a list of pack-name strings"}, 400)
         # Only a real learn pack or the default may be named — a pack name reaches
         # bb_config via $BABS_PACK, so never let an arbitrary string through.
         home = _learn_resolve_babs_home()
@@ -108493,9 +109550,6 @@ def _h_recall_knowledge(app, payload):
         if bad:
             return ({"error": f"unknown pack(s): {', '.join(bad[:5])}. "
                      f"Call learn-list for the sessions on this machine."}, 400)
-    if _learn_resolve_babs_home() is None:
-        return ({"error": "Babs corpus repo not found - clone github.com/ATinyGreenCell/babs "
-                 "to ~/babs or set $SPLICECRAFT_BABS_HOME"}, 400)
     res = _babs_recall(query, k=k, web=web, packs=packs)
     return {"query": query, "count": res["count"], "passages": res["passages"],
             "packs_searched": res["packs_searched"], "errors": res["errors"]}

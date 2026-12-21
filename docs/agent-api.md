@@ -224,7 +224,7 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 
 ## Endpoint inventory
 
-~307 endpoints across:
+~308 endpoints across:
 
 - **Records** — `new-plasmid` (create from a raw sequence, the Ctrl+N
   flow; pass `parts: [[start, end], …]` on a feature to author a SPLICED
@@ -1262,6 +1262,67 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   Only topic query strings leave the machine — never your sequences. The crawl
   engine lives in the separate Babs repo (`bb_learn.py`); each topic is isolated in
   its own corpus + vector collection.
+- **Is the engine there, current and still growing?** (`babs-status`) — every
+  endpoint in the two groups around this one shells a SEPARATE repo, the Babs
+  engine (usually `~/babs`), and from the outside three different conditions
+  used to read the same: no checkout, a checkout too old for this SpliceCraft,
+  and one that works but whose corpus stopped updating. `babs-status {}` is
+  read-only and local (it reads files in the checkout; it starts nothing and
+  sends nothing) and always answers `200`:
+
+  ```json
+  {"state": "outdated", "ready": false, "home": "~/babs",
+   "branch": "feat/old-work", "default_branch": "main", "venv": true,
+   "missing": ["bb_ingest.py --search", "bb_learn.py", "rag_bot.py --retrieve",
+               "bb_memory.py", "bb_websearch.py"],
+   "hint": "the Babs checkout at ~/babs is on branch 'feat/old-work' and lacks ... "
+           "cd ~/babs && git checkout main && git pull ..., then "
+           "`splicecraft babs-setup --dir ~/babs`",
+   "passed_over": null,
+   "capabilities": {"search": true, "search_oa": false, "index": true,
+                    "learn": false, "recall": false, "memory": false,
+                    "ingest_url": false},
+   "config": {"env_file": true, "chat_model": "dolphin3:latest",
+              "embed_model": "nomic-embed-text",
+              "ollama_host": "http://127.0.0.1:11434",
+              "sources": {"chat_model": "babs.local.env",
+                          "embed_model": "babs.local.env",
+                          "ollama_host": "default"},
+              "empty": [], "problems": []},
+   "update": {"status": "ok", "last_finish": "2026-10-20T07:41:12+00:00",
+              "age_days": 61.2, "stale": true, "hung": false, "accepted": 4,
+              "timer": "disabled", "last_start": "...", "last_fail": null}}
+  ```
+
+  `state` is `ok`, `outdated` or `missing`. With no checkout every Babs
+  endpoint answers `400`; with an out-of-date one, each endpoint answers `400`
+  only if it needs something in `missing` (a checkout can keep its memory
+  while lacking recall) — and either way the error says which it is instead of
+  "repo not found" for a directory that exists. Every state has the same keys:
+  with no checkout, each capability is `false` and `config` / `update` are
+  `null`. `passed_over` is `null`, or `{home, missing}` for an out-of-date
+  checkout that is listed ahead of the one in use and was skipped for it.
+  `missing` names a script that
+  is absent (`bb_learn.py`) or one that predates the flag SpliceCraft passes it
+  (`bb_ingest.py --search`); `hint` is the exact command for the user —
+  different for a checkout parked on a side branch, where `git pull` changes
+  nothing, and always naming the checkout (`--dir`), because the same command
+  without it acts on wherever the shell it is pasted into points. `ready` adds
+  the `venv` check: a checkout nobody bootstrapped starts its jobs with
+  SpliceCraft's own Python and fails on the first import — `learn-start` still
+  launches there, and says so in a `warning`.
+  `config` is what a job launched NOW will run on. It is read from the
+  checkout's `babs.local.env` — the file the engine's own shell and nightly
+  timer use — and the file wins over this process's environment, so all three
+  agree; `problems` lists any of its lines that could not be applied (line
+  numbers and key names, never a value), and `empty` names a model variable
+  set to nothing — the engine does not substitute its default for an empty
+  value, so that job would fail. `update` is the nightly corpus
+  self-update: `stale` means no successful run in over two days, and `timer`
+  (`enabled` / `disabled` / `not-installed` / `unknown` off Linux) says whether
+  anything is scheduled to fix that. Nothing here is a secret — only the two
+  model names and the host are surfaced from the env file, with any
+  `user:pass@` stripped — and the home directory is scrubbed to `~`.
 - **Corpus, memory + reference** (`recall-knowledge`, `index-library`,
   `ingest-url`, `remember-fact`, `memory-list`, `memory-forget`,
   `reference-lookup`, `learn-merge`) — what Babs KNOWS, as opposed to what she can

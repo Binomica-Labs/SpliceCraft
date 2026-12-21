@@ -470,7 +470,10 @@ enforces, and — from a source checkout — `scripts/babs_eval.py` grades your 
 everyday tasks.
 
 Needs Ollama running locally; `splicecraft babs-setup` bootstraps the engine in
-one command. Details: [`docs/features.md`](docs/features.md).
+one command (`--update` brings an older checkout current, and a re-run keeps
+your model settings). The tab shows which model its background jobs run on and
+when the corpus last updated, and says so when it has stopped growing. Details:
+[`docs/features.md`](docs/features.md).
 
 ### AUTOLAB
 

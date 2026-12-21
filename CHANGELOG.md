@@ -14,6 +14,120 @@
 
 ---
 
+## [1.3.27] — 2026-12-20
+
+### Bug fixes
+
+- **Babs' background jobs ignored the model you chose for her.** The Babs
+  engine keeps each machine's model choice in a settings file,
+  `babs.local.env`, which its own shell and its nightly update both read.
+  SpliceCraft started her scripts without it, so every paper search, Learn
+  session, corpus recall and re-index it launched ran on the engine's built-in
+  defaults instead. On a machine whose chosen chat model isn't the default, a
+  Learn session died with "model not found" before fetching a single paper;
+  where the default happened to be installed it ran — on a different model, and
+  against a different Ollama server, than the one you had picked, without
+  saying so. Jobs started from SpliceCraft now run on the same model, embedder
+  and server as everything else on that machine.
+- **An out-of-date Babs checkout was reported as "not found".** If `~/babs`
+  was there but older than this SpliceCraft, the Learn tab said *Babs corpus
+  tools not found. Clone … to ~/babs* — advice to clone over the directory
+  that holds your corpus — while the Paper scraper tab, on the same checkout,
+  looked ready, started, and failed part-way through on an option the older
+  engine doesn't have, in a log. Both tabs, the chat notes and the agent API now
+  say *out of date*, list what is missing and give the exact command to fix it;
+  a checkout sitting on a side branch gets the different advice it needs. The
+  Paper scraper still runs on an older checkout, says it can only reach Europe
+  PMC until it is updated, and writes the skipped step into the job log.
+- **`splicecraft babs-setup` called a stale checkout "ready".** It skipped the
+  clone, ran the equally old bootstrap and printed *Babs ready* while the Learn
+  tab still said the engine was missing. It now checks first and tells you how
+  to update; *ready* is printed only when the BABS tab will actually work.
+- **Re-running `splicecraft babs-setup` reset Babs' model and deleted your
+  other settings.** The engine's bootstrap rewrites `babs.local.env` from
+  scratch. On a machine that was already set up, that put the chat model back
+  to the default — downloading several gigabytes to do it — and dropped
+  everything else in the file: a custom Ollama server address, an API key. The
+  next nightly update then talked to the wrong server. A re-run now keeps the
+  model you had and puts every other setting back exactly as you wrote it;
+  anything that can't be carried over line by line (a value spanning several
+  lines, shell code) is saved whole beside the corpus and its path printed. To
+  change model, pass it as before:
+  `BABS_CHAT_MODEL=<tag> splicecraft babs-setup`.
+- **The two Babs tabs could be working on different checkouts.** With an old
+  checkout listed ahead of a current one, papers found by the Paper scraper
+  went into a corpus that corpus recall never read.
+- **The "re-embed your corpus?" prompt could name the wrong embedding model**
+  — the default one, on a machine whose Babs engine was set to use another.
+
+### New features
+
+- **The BABS tab shows the engine's pulse.** The Paper scraper tab now says
+  which chat model, embedding model and Ollama server Babs' jobs will run on,
+  when the corpus last updated and how many papers that run kept. If the corpus
+  has stopped growing — the nightly update switched off, never installed,
+  failing, or hung — it says which, and what to type. A corpus could previously
+  stop updating for months and look exactly like one that was current.
+- **`splicecraft babs-setup --update`** fast-forwards an existing checkout
+  before bootstrapping it. It never switches branch, stashes or discards your
+  edits; when it can't update cleanly it prints what to run instead. Without
+  the flag, an existing checkout's code is left exactly as it is.
+- **`babs-status`** (agent API): one read-only call reporting whether the Babs
+  engine is installed, current and ready, what it lacks if it isn't, which
+  models its jobs run on, and whether its corpus is still updating. The other
+  Babs endpoints now say *which* problem they hit instead of "repo not found".
+
+### Hardening
+
+- Babs' settings file is read, never executed. A line that needs a shell to
+  work out (`$VAR`, `$(...)`) is listed in the tab instead of being guessed at,
+  and every value SpliceCraft does take from the file was checked against what
+  a real shell sets from the same file.
+- Notes about that file name the line and the setting, never the value — it is
+  where API keys go.
+- A Babs checkout that was cloned but never bootstrapped now says so in the
+  tab, in `babs-status` and in the reply of a Learn session started over the
+  agent API, instead of failing on its first import without a word.
+- `splicecraft babs-setup` puts your settings back even when it is cut short —
+  Ctrl-C, a closed terminal, a dropped SSH session — after the bootstrap has
+  already rewritten the file.
+- If the existing settings file names a model in a way SpliceCraft can't read
+  (through a shell variable, say), `babs-setup` stops before the bootstrap and
+  asks you to name it, rather than letting the bootstrap record its own
+  default. For the embedding model that default would no longer match your
+  corpus index.
+- A settings file that is a symlink stays one and keeps its permissions, and no
+  temporary copy of it is written next to it.
+- A Babs checkout too old to search at all no longer starts a paper search
+  that could only fail; the tab says so and the button is disabled.
+- A mistyped Babs location (`~nosuchuser/babs`, or a setting that isn't a
+  path) is skipped instead of taking the BABS tab down.
+- Before the bootstrap runs, `babs-setup` now puts a copy of your settings
+  file on disk (inside the checkout's `knowledge_base/`, readable only by
+  you) and removes it once every setting is confirmed carried over — so a run
+  that is killed or loses power half-way cannot take your settings with it.
+- If your settings file points Babs at an Ollama address where nothing is
+  listening (a bridge or proxy that is down), `babs-setup` stops instead of
+  letting the bootstrap start a second Ollama on that address.
+- `babs-setup --update` cannot stash or rebase your work, whatever your git
+  configuration says; and if the update fails, setup stops there rather than
+  carrying on to "ready".
+- The update command the tab and the agent API suggest always names the
+  checkout it is about, so pasting it into another shell cannot act on a
+  different one.
+- `babs-setup` tells you when a value from your shell replaces one in the
+  settings file (a shell with Babs' venv activated still carries the file's
+  older values), and when the checkout it set up is not the one SpliceCraft
+  will actually use.
+- Each Babs feature now asks only for what it needs: a checkout from between
+  two engine releases keeps its memory, while corpus recall and page ingest
+  say exactly what is missing instead of failing inside the engine.
+- `export A=1 B=2` on one line of the settings file is read as the two
+  settings it is. A `BABS_PACK` line there is deliberately not applied to
+  jobs SpliceCraft starts, so recall always reads what a search just added.
+- If an out-of-date checkout is listed ahead of the one in use, the tab and
+  `babs-status` name it instead of skipping it silently.
+
 ## [1.3.26] — 2026-12-18
 
 ### Bug fixes

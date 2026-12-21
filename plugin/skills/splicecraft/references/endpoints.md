@@ -1,6 +1,6 @@
 # The endpoint surface, organised by job
 
-307 endpoints as of SpliceCraft 1.3.20. **`splicecraft-cli tools --json` is
+308 endpoints as of SpliceCraft 1.3.27. **`splicecraft-cli tools --json` is
 always authoritative** — this file helps you find the right name and warns you
 about the sharp edges; the endpoint's own `doc_full` is the contract.
 
@@ -654,13 +654,27 @@ Enzyme collections scope a restriction scan to what's actually on the bench.
 
 `reference-lookup` `recall-knowledge` `index-library` `ingest-url`
 `remember-fact` `memory-list` `memory-forget` `learn-start` `learn-status`
-`learn-results` `learn-list` `learn-merge` `literature-search` `patent-search`
-`web-search` `wikipedia-search` `read-url` `uniprot-search` `fpbase-search`
+`learn-results` `learn-list` `learn-merge` `babs-status` `literature-search`
+`patent-search` `web-search` `wikipedia-search` `read-url` `uniprot-search`
+`fpbase-search`
 
 - `reference-lookup` is **local and instant**: curated registries of antibiotics
   with working concentrations, promoters, terminators, origins, Type IIS enzymes,
   strains and genotypes, binary/CRISPR vectors, base and prime editors, media,
   PGRs, recipes. Prefer it over your own recall for any named reagent.
+- **Call `babs-status` first when anything in this cluster 400s**, or before
+  you tell the user the corpus has nothing. The corpus tools shell a separate
+  repo (the "Babs engine", usually `~/babs`), and three different things read
+  alike from the outside: no checkout (`state: "missing"`), a checkout too old
+  for this SpliceCraft (`state: "outdated"` — `missing` lists the scripts or
+  flags it lacks and `hint` is the exact command to give the user), and one
+  that works but has stopped growing (`update.stale`, with `update.timer`
+  saying whether the nightly update is `enabled`; `update` and `config` are
+  `null` when `state` is `missing`). It also reports which chat and embedding
+  model a job you launch will run on (`config`), and `ready`. Read-only and
+  local. **Never tell a user to clone the repo when `state` is `outdated`** —
+  the directory is there and holds their corpus; relay `hint` as it is,
+  including its `--dir`.
 - `recall-knowledge` returns ranked **cited passages** from the local corpus, not
   a generated answer. `index-library` indexes the user's own plasmids, primers,
   parts and notebook into a private local pack, so recall can answer "which of my

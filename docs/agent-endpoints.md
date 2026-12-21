@@ -26,6 +26,7 @@ Regenerate with `python3 scripts/gen_agent_endpoint_index.py`.
 | `assemble-operon` | R | Assemble a contiguous bacterial operon from CDSs, each RBS reverse-designed (context-aware) to its target relative strength. Body: `{genes: [{cds,… |
 | `attach-experiment-image` | W | Attach a file to a lab-notebook experiment and embed a markdown reference in its body — the agent counterpart to the experiment screen's "Attach… |
 | `auto-detect-entry-vectors` | W | Run the Type-IIS-digest auto-detection pass across every library entry and bind newly-detected acceptors to their grammar roles. Body:… |
+| `babs-status` | R | Is the Babs research engine installed, up to date, and still growing its corpus? Body: `{}`. Read-only - reads files in the babs checkout; starts… |
 | `blast` | R | In-process BLASTN / BLASTP against the user's plasmid collections. Body: `{query, program?, collections?, max_hits?, six_frame?, backend?}`.… |
 | `blast-online` | R | Remote NCBI BLAST via the public URL API. Body: `{query, program?, database?, max_hits?}`. |
 | `bulk-export-collection` | W | Write every plasmid in `collection` to `dir` as files of `format`. Body: `{collection, format, dir}`. `format` ∈ {"genbank", "embl", "fasta",… |

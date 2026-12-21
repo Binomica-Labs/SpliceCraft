@@ -1788,12 +1788,30 @@ def main(argv: list[str] | None = None) -> int:
         # release CI will, closing the version-drift window to ~minutes).
         env = dict(os.environ)
         env.setdefault("PYRIGHT_PYTHON_FORCE_VERSION", "latest")
+        # pyright runs on Node, and V8 caps its heap at about 2 GB on a machine
+        # with under ~15 GB of RAM (4 GB above that — which is why CI's 16 GB
+        # runner never sees this). Checking this tree needs ~2.8 GB (measured
+        # 2026-12-20), so on a 14 GB laptop the gate died with "JavaScript heap
+        # out of memory" — after the version bump, and reported as type errors.
+        # Give it room, unless the caller already chose a heap size.
+        if "--max-old-space-size" not in env.get("NODE_OPTIONS", ""):
+            env["NODE_OPTIONS"] = (env.get("NODE_OPTIONS", "")
+                                   + " --max-old-space-size=4096").strip()
         try:
             proc = subprocess.run(["pyright"], env=env)
         except FileNotFoundError:
             _die("pyright not installed — run `pip install -e \".[dev]\"` (it "
                  "is in the dev extras), or set SPLICECRAFT_SKIP_PYRIGHT=1 to "
                  "release offline / past a flaky pyright download.")
+        if proc.returncode not in (0, 1):
+            # 1 is "type errors found". Anything else is the CHECKER failing —
+            # a crash, an out-of-memory, a bad config — and calling that "pyright
+            # reported errors" sends the maintainer looking for a type error
+            # that is not there.
+            _die(f"pyright itself failed (exit {proc.returncode}) — a crash in "
+                 "the checker, NOT a type error; see its output above. Nothing "
+                 "is wrong with the release so far: fix the cause and run the "
+                 "same command again (the bump is safe to repeat).")
         if proc.returncode != 0:
             _die("pyright reported errors — the CI lint gate would fail and "
                  "the post-release badge would go red. Fix them, or set "

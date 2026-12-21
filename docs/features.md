@@ -1038,9 +1038,34 @@ hidden by default, a **context lifebar**, a copy-pasteable transcript
   models, and pull with a live bytes/speed progress bar.
 - **Paper scraper** — runs the real [Babs](https://github.com/ATinyGreenCell/babs)
   background search (Europe PMC, OpenAlex, CORE, CGSpace, DOAJ) and
-  re-index, with a jobs view and log tail. Shown only when the Babs
-  repo is present (`~/babs`, or `$SPLICECRAFT_BABS_HOME`). Changing
-  the *embedding* model warns that the corpus needs re-ingesting.
+  re-index, with a jobs view and log tail. Needs the Babs repo
+  (`~/babs`, or `$SPLICECRAFT_BABS_HOME`). Changing the *embedding*
+  model warns that the corpus needs re-ingesting.
+- **Engine status** — the Paper scraper and Learn tabs say where the
+  Babs engine lives and which chat model, embedding model and Ollama
+  server its jobs will run on; the Paper scraper tab also says when
+  the corpus last updated. A corpus that has stopped growing is called
+  out with the reason and the fix — the nightly update switched off,
+  never installed, or failing — rather than looking the same as one
+  that is current. A checkout too old for this SpliceCraft is reported
+  as *out of date*, with what it lacks and the exact command to update
+  it, instead of "not found"; the Paper scraper still runs on one,
+  says which sources it can no longer reach, and notes the skipped
+  step in the job log. Each feature asks only for what it needs, so an
+  in-between checkout keeps its memory while recall says what is
+  missing. If an out-of-date checkout is listed ahead of the one in
+  use, the tab names it instead of skipping it silently. Same report
+  over the agent API: `babs-status`.
+- **The engine's own settings are honoured** — Babs keeps each
+  machine's model choice in `babs.local.env` in its checkout. Every
+  job SpliceCraft launches (paper search, Learn, recall, re-index,
+  page ingest) now runs with that file, so it uses the same model,
+  embedder and Ollama server as Babs' nightly update and your own
+  activated shell. Lines that need a shell to evaluate (`$VAR`,
+  `$(...)`) are not guessed at — the tab lists them. The one setting
+  not taken from the file is `BABS_PACK`: which knowledge pack a job
+  works on is chosen per launch, so that recall reads what a search
+  just added.
 - **Persistent memory** — `/remember <fact>` survives across sessions
   as hand-editable markdown; `/memory` lists it, `/forget <slug>`
   removes one.
@@ -1049,7 +1074,28 @@ The tab is persistent — conversation, model choice and agent mode
 survive switching away, and a model download keeps running while you
 work elsewhere. Requires `ollama serve` locally (or
 `$SPLICECRAFT_OLLAMA_HOST`); `splicecraft babs-setup` clones and
-bootstraps the engine in one command.
+bootstraps the engine in one command. Re-running it is safe: the
+model choice and every other setting in `babs.local.env` are kept (the
+engine's bootstrap rewrites that file from scratch) — also when the run
+is cut short by Ctrl-C or a dropped session. A line that cannot be
+carried over on its own (a value spanning several lines, shell code)
+is saved whole beside the corpus and its path printed; and if the file
+names a model in a way that can't be read without a shell, setup stops
+first and asks you to name it rather than let the bootstrap record its
+default. Before the bootstrap runs, the existing file is copied into
+the checkout's `knowledge_base/` and removed again once every setting
+is confirmed carried over, so a run that dies half-way still leaves it
+on disk. If the file points Babs at an Ollama address where nothing is
+listening, setup stops rather than let the bootstrap start a second
+Ollama on that address. To change model you pass it the way the
+bootstrap takes it — `BABS_CHAT_MODEL=<tag> splicecraft babs-setup`
+(setup says so when a value from your shell replaces the file's, since
+a shell with Babs' venv activated carries the file's older values). An
+existing checkout's
+code is left alone unless you add `--update`, which fast-forwards it on
+its main branch and never switches branch, stashes or discards your
+edits; when it cannot update cleanly it prints what to run instead.
+"Babs ready" is printed only when the BABS tab will actually work.
 
 ## AUTOLAB (Opentrons OT-2)
 
