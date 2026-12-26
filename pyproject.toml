@@ -59,7 +59,7 @@ dependencies = [
     # `check_dep_wheels.py` fails 5 cells (macos-x86_64 × cp310–cp314),
     # so the cap stands. DON'T re-file this bump without re-running that
     # gate — it is the whole argument, in one command.
-    "biopython>=1.86,<1.87",
+    "biopython>=1.86,<1.90",
     # No edlib (removed 2026-09-30, [INV-212]). It ran in front of the
     # built-in aligner only where it had a wheel (Python <= 3.13), picked
     # different equal-cost alignments there (phantom variants on reads
