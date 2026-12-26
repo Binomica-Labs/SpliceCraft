@@ -14,6 +14,52 @@
 
 ---
 
+## [Unreleased]
+
+### Bug fixes
+
+- **Golden Gate: declaring a part circular worked in the preview and was
+  ignored by the save.** A part can be handed to a Golden Gate reaction as a
+  linear fragment or as a whole circular plasmid, and the two release different
+  pieces — there is no way to tell them apart from the bases alone, so you
+  declare which it is. `simulate-golden-gate` read that declaration;
+  `golden-gate-assemble`, given the very same request, threw it away and
+  digested every part as linear. It didn't warn, and it didn't refuse. So a
+  design the preview correctly **refused as ambiguous** — "BsaI releases TWO
+  fragments from this part, which one is the part?" — was built and saved to
+  your library by the next call, reported as a success. For a circular part
+  whose cassette spans the origin, the piece that ends up in the product can be
+  the plasmid's **backbone** instead of the part you meant. Both halves now read
+  the declaration through the same code, so the preview and the save can no
+  longer disagree about what you handed them, and any other endpoint given the
+  same setting now says it doesn't take it instead of quietly dropping it.
+- **A setting the Golden Gate preview had honoured was reported back as
+  ignored.** The preview acted on the per-part topology and then listed it among
+  the keys it had disregarded — the reply contradicting what it had just done.
+- **"New plasmid" quietly built a linear molecule when you asked for a circular
+  one.** The agent API answers with `topology: "circular"` or `"linear"`, but it
+  only accepted the setting spelled `circular: true`. Anyone who took a reply and
+  sent it back as the next request — the obvious thing to do — got a **linear**
+  plasmid with no error. Both spellings are now accepted, and asking for two
+  different topologies at once is refused rather than silently resolved.
+
+### Documentation
+
+- **New agent-skill reference `references/rough-spots.md`** — the traps an
+  agent actually hits while driving the HTTP agent API: the two-line
+  `port\ntoken` token file, endpoints at the root path (not `/api/…`), reads
+  taking POST JSON for nested bodies, HTTP-200-with-`ok:false` assemblies, the
+  BsaI 1-bp overhang spacer, per-endpoint dry-run keys (`apply` vs `dry_run`),
+  dirty-canvas and active-collection targeting, idempotency keys, the sandbox
+  recipe, and the two egress gates. Every claim on the page was re-checked
+  against a live session before it shipped, which is how the Golden Gate bug
+  above was found. It also spells out a rule the API never stated plainly:
+  unknown request keys are **soft** by default and come back listed in
+  `ignored`, so a `200` is not proof that everything you sent was understood.
+  Linked from the skill's Reference material section.
+
+---
+
 ## [1.3.27] — 2026-12-20
 
 ### Bug fixes

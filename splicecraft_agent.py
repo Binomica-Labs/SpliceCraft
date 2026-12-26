@@ -758,6 +758,13 @@ _AGENT_DANGEROUS_PARAMS = frozenset({
     # elsewhere hands back a feature-BARE construct to a caller who asked for
     # an annotated one and has no way to tell (blue field report #7).
     "carry_annotations",
+    # `part_circular` declares each part's TOPOLOGY, which decides what the
+    # digest releases — a circular part gives up two bodies, and reading it as
+    # linear can hand the assembly a BACKBONE in place of the part. Only the
+    # Golden Gate pair implements it; it was silently dropped by
+    # `golden-gate-assemble`, which saved, `ok: true`, the very design
+    # `simulate-golden-gate` had refused as ambiguous ([INV-247]).
+    "part_circular",
 })
 
 
@@ -7827,6 +7834,46 @@ def _agent_golden_gate_inputs(payload):
     return clean, vseq, match[0], None
 
 
+def _agent_gg_part_circular(payload, parts):
+    """Parse ``part_circular`` — the per-part topology declaration shared by
+    `simulate-golden-gate` (the preview) and `golden-gate-assemble` (the
+    save). Returns ``(list[bool] | None, None)`` or ``(None, (err, status))``.
+
+    Parts are digested as LINEAR fragments when it is absent. A part handed
+    over as a whole circular PLASMID releases two bodies instead of one, and
+    there is no sequence-only way to tell the two shapes apart (measured:
+    every shape releases exactly two two-cut bodies read as a circle), so the
+    caller declares it.
+
+    **This lives here, not in a handler, because it used to live in the
+    preview ALONE** — the save neither honoured the key nor refused it
+    (`part_circular` was missing from the save's allow-list AND from
+    `_AGENT_DANGEROUS_PARAMS`, and the save builds no ``ignored`` echo), so a
+    part declared circular was re-read as LINEAR on the way to the library:
+    `simulate-golden-gate` refused the design as ambiguous and
+    `golden-gate-assemble`, handed the SAME payload, saved it ``ok: true``.
+    One parser, both callers, so the pair cannot disagree again — the
+    docstring's promise that the save "extends `simulate-golden-gate`" is
+    only true if the shared keys are parsed once. See [INV-247]."""
+    raw = payload.get("part_circular")
+    if raw is None:
+        return None, None
+    if not isinstance(raw, (list, tuple)):
+        return None, ({"error": "'part_circular' must be a list of booleans, "
+                                "one per part"}, 400)
+    if len(raw) != len(parts):
+        return None, ({"error": f"'part_circular' has {len(raw)} entries "
+                                f"but {len(parts)} parts were supplied — pass "
+                                f"one per part, in the same order"}, 400)
+    flags: "list[bool]" = []
+    for idx, v in enumerate(raw):
+        flag = _coerce_bool(v, name=f"part_circular[{idx}]")
+        if isinstance(flag, str):
+            return None, ({"error": flag}, 400)
+        flags.append(flag)
+    return flags, None
+
+
 @_agent_endpoint("simulate-golden-gate")
 def _h_simulate_golden_gate(app, payload):
     """Dry-run a Golden Gate / MoClo (Type IIS) one-pot assembly. Body:
@@ -7882,29 +7929,11 @@ def _h_simulate_golden_gate(app, payload):
      carried, carry_err) = _agent_gg_carry_features(payload, parts, vseq)
     if carry_err is not None:
         return carry_err
-    # Per-part topology. Parts are digested as LINEAR fragments by default
-    # (unchanged), but a part supplied as a whole circular plasmid whose
-    # cassette spans bp 0 releases its BACKBONE instead of the part — and
-    # until `parts_released` landed, nothing in the response said so. There is
-    # no sequence-only way to tell the two apart (measured: every shape
-    # releases exactly two two-cut bodies read as a circle), so the caller
-    # declares it.
-    raw_circ = payload.get("part_circular")
-    part_circ: "list[bool] | None" = None
-    if raw_circ is not None:
-        if not isinstance(raw_circ, (list, tuple)):
-            return ({"error": "'part_circular' must be a list of booleans, "
-                              "one per part"}, 400)
-        if len(raw_circ) != len(parts):
-            return ({"error": f"'part_circular' has {len(raw_circ)} entries "
-                              f"but {len(parts)} parts were supplied — pass "
-                              f"one per part, in the same order"}, 400)
-        part_circ = []
-        for idx, v in enumerate(raw_circ):
-            flag = _coerce_bool(v, name=f"part_circular[{idx}]")
-            if isinstance(flag, str):
-                return ({"error": flag}, 400)
-            part_circ.append(flag)
+    # Per-part topology — parsed by the helper `golden-gate-assemble` shares,
+    # so the preview and the save read the key identically ([INV-247]).
+    part_circ, circ_err = _agent_gg_part_circular(payload, parts)
+    if circ_err is not None:
+        return circ_err
     try:
         result = _simulate_golden_gate(
             parts, vseq, enzyme=enzyme,
@@ -7927,7 +7956,15 @@ def _h_simulate_golden_gate(app, payload):
             "ignored": _agent_ignored_keys(
                 payload, {"parts", "vector", "enzyme", "carry_annotations",
                            "carry_strict", "vector_name",
-                           "vector_collection"})}
+                           "vector_collection",
+                           # Was MISSING, so an honoured `part_circular` came
+                           # back listed as ignored — the response flatly
+                           # contradicting the topology it had just acted on
+                           # ([INV-247]). `ignored` exists to make a no-op
+                           # visible; a false entry on the one key guarding
+                           # the backbone-as-part footgun teaches a careful
+                           # caller to distrust a parameter that works.
+                           "part_circular"})}
 
 
 _AGENT_MUT_RE = re.compile(r"^([A-Z])(\d{1,5})([A-Z\*])$")

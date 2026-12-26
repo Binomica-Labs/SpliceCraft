@@ -107289,6 +107289,7 @@ from splicecraft_agent import (  # noqa: E402  (registers endpoints into _state.
     _h_simulate_traditional_cloning as _h_simulate_traditional_cloning,
     _agent_golden_gate_inputs as _agent_golden_gate_inputs,
     _agent_gg_carry_features as _agent_gg_carry_features,
+    _agent_gg_part_circular as _agent_gg_part_circular,
     _agent_resolve_carry_entry as _agent_resolve_carry_entry,
     _h_simulate_golden_gate as _h_simulate_golden_gate,
     _h_get_sequence as _h_get_sequence,
@@ -111320,6 +111321,11 @@ def _h_new_plasmid(app, payload):
     canvas — the agent counterpart to Ctrl+N (New Plasmid). Body:
     ``{name, sequence, circular?=false, features?}``.
 
+    Topology may be given as ``circular: true`` or as
+    ``topology: "circular" | "linear"`` — the same spelling this endpoint
+    ANSWERS with, so the response round-trips as a request. Passing both with
+    different meanings is a 400 ([INV-247]).
+
     `sequence` is IUPAC DNA (capped at 1 Mbp). `features` is an OPTIONAL
     list of ``{start, end, strand?=1, name?, feature_type?, color?,
     qualifiers?, parts?}`` (0-based half-open; a feature whose ``end``
@@ -111344,6 +111350,38 @@ def _h_new_plasmid(app, payload):
     if not bases:
         return ({"error": "'sequence' is empty after sanitising"}, 400)
     circular = _payload_bool(payload, "circular", False)
+    # `topology` is what this endpoint ANSWERS with ("circular" / "linear"),
+    # so a caller round-tripping the response as the next request sent it
+    # back — and it was a soft unknown: the plasmid was built LINEAR and the
+    # key only showed up in `ignored`. Accept the response's own vocabulary
+    # ([INV-247]); a value that CONTRADICTS an explicit `circular` is refused
+    # rather than resolved, since nothing here can know which one was meant.
+    raw_topo = payload.get("topology")
+    if raw_topo is not None and not (
+            isinstance(raw_topo, str) and not raw_topo.strip()):
+        if not isinstance(raw_topo, str):
+            return ({"error": "'topology' must be \"circular\" or \"linear\""},
+                    400)
+        topo = raw_topo.strip().lower()
+        if topo not in ("circular", "linear"):
+            return ({"error": f"unknown 'topology' {raw_topo!r} — pass "
+                              '"circular" or "linear"'}, 400)
+        topo_circular = (topo == "circular")
+        # Only a value that SAYS something counts as a second opinion. A typed
+        # client sends an unused optional as `null` / `""` (the idiom
+        # `_agent_routing_value_inert` exists to tolerate — refusing on key
+        # presence alone once broke ~120 write endpoints), and `_payload_bool`
+        # maps both to the `False` DEFAULT, which would read as "linear" and
+        # 400 a request that only ever named one topology.
+        circ_raw = payload.get("circular")
+        circ_explicit = ("circular" in payload and circ_raw is not None
+                         and not (isinstance(circ_raw, str)
+                                  and not circ_raw.strip()))
+        if circ_explicit and topo_circular != circular:
+            return ({"error": (
+                f"'topology' says {topo!r} but 'circular' says "
+                f"{circular!r} — pass one or the other, not both")}, 400)
+        circular = topo_circular
     feats_raw = payload.get("features") or []
     if not isinstance(feats_raw, list):
         return ({"error": "'features' must be a list of dicts"}, 400)
@@ -111378,7 +111416,8 @@ def _h_new_plasmid(app, payload):
         "n_features": sum(1 for f in record.features if f.type != "source"),
         "saved":      False,
         "ignored":    _agent_ignored_keys(
-            payload, {"name", "sequence", "circular", "features"}),
+            payload, {"name", "sequence", "circular", "topology",
+                      "features"}),
     }
 
 
@@ -117623,6 +117662,11 @@ def _h_golden_gate_assemble(app, payload):
     the library — the Type IIS counterpart to `gibson-assemble`. Body extends
     `simulate-golden-gate` with ``product_name?: str``.
 
+    ``part_circular: [bool, …]`` (one per part) is read here EXACTLY as the
+    preview reads it, through the same parser — preview and save must agree
+    about what each part's topology is, or this endpoint saves a design the
+    preview refused ([INV-247]).
+
     Digests the parts + vector with the enzyme (BsaI by default), chains them
     by overhang into a circular product, and saves it (source
     ``agent:golden-gate``). A failed assembly (no closed circle, a part that
@@ -117661,7 +117705,7 @@ def _h_golden_gate_assemble(app, payload):
     if (derr := _agent_reject_dangerous_unknowns(
             payload, {"parts", "vector", "enzyme", "product_name",
                       "carry_annotations", "carry_strict", "vector_name",
-                      "vector_collection"})) is not None:
+                      "vector_collection", "part_circular"})) is not None:
         return derr
     parts, vseq, enzyme, err = _agent_golden_gate_inputs(payload)
     if err is not None:
@@ -117673,10 +117717,18 @@ def _h_golden_gate_assemble(app, payload):
      carried, carry_err) = _agent_gg_carry_features(payload, parts, vseq)
     if carry_err is not None:
         return carry_err
+    # Per-part topology, through the SAME parser the preview uses. Omitting it
+    # here re-read a part declared circular as LINEAR on the way to the
+    # library, so this endpoint saved — `ok: true` — the design
+    # `simulate-golden-gate` had just refused as ambiguous ([INV-247]).
+    part_circ, circ_err = _agent_gg_part_circular(payload, parts)
+    if circ_err is not None:
+        return circ_err
     try:
         result = _simulate_golden_gate(
             parts, vseq, enzyme=enzyme,
-            part_features=part_feats, vector_features=vec_feats)
+            part_features=part_feats, vector_features=vec_feats,
+            part_circular=part_circ)
     except Exception as exc:
         _log.exception("agent golden-gate-assemble: assembler failed")
         return ({"error": f"assembler failed: {_scrub_path(str(exc))}"}, 500)

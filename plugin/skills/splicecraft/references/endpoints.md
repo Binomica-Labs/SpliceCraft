@@ -323,7 +323,10 @@ Entry vectors / grammars / parts bins: `list-entry-vectors` `get-entry-vector`
   matters: a part handed over as a whole circular PLASMID whose cassette spans
   bp 0 releases its BACKBONE as the "part", and `ok` is still true. There is no
   way to tell a fragment from a plasmid from the bases alone, so check
-  `parts_released` or declare the topology.
+  `parts_released` or declare the topology — `part_circular: [bool, …]`, a
+  list with one entry per part, in part order (a bare `true` is a 400).
+  `golden-gate-assemble` reads that declaration exactly as the preview does,
+  so the two cannot disagree about a part's shape ([INV-247]).
 - `check-acceptor-vector` answers "is this plasmid a usable acceptor for this
   grammar": sites per enzyme, which fragment is the stuffer and what overhangs
   it presents, the detected α/Ω role (**with the reason when detection fails**),
