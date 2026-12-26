@@ -482,6 +482,10 @@ Load as needed — detail, not prerequisites:
   codon optimization, read verification, notebook. Read the one matching the job.
 - **`references/endpoints.md`** — all 308 endpoints organised by what you're
   trying to do, with the per-cluster gotchas worth knowing before you call.
+- **`references/rough-spots.md`** — the traps an agent actually hits, in one
+  page: wire-protocol gotchas (two-line token file, root paths, POST-only JSON),
+  HTTP-200-but-`ok:false` assemblies, per-endpoint dry-run keys, dirty-canvas and
+  active-collection targeting, sandboxing. Read this before the first write.
 
 SpliceCraft keeps its own reference docs in the project's source tree:
 

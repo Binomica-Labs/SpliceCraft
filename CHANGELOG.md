@@ -14,6 +14,22 @@
 
 ---
 
+## [Unreleased]
+
+### Documentation
+
+- **New agent-skill reference `references/rough-spots.md`** — the traps an
+  agent actually hits while driving the HTTP agent API, collected from a live
+  1.3.27 session and the existing SKILL.md catalogue: the two-line
+  `port\ntoken` token file, endpoints at the root path (not `/api/…`), reads
+  taking POST JSON for nested bodies, HTTP-200-with-`ok:false` assemblies, the
+  BsaI 1-bp overhang spacer, per-endpoint dry-run keys (`apply` vs `dry_run`),
+  dirty-canvas and active-collection targeting, idempotency keys, the sandbox
+  recipe (`SPLICECRAFT_DATA_DIR`), and the two egress gates. Linked from the
+  skill's Reference material section.
+
+---
+
 ## [1.3.27] — 2026-12-20
 
 ### Bug fixes
