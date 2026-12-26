@@ -160,6 +160,8 @@ Regenerate with `python3 scripts/gen_agent_endpoint_index.py`.
 | `learn-results` | R | What a Background Learning session has KEPT so far. Body: `{slug, limit?}`. Per-paper records (title, url, relevance_score, hop) sorted by score,… |
 | `learn-start` | W | Launch a Background Learning session: grow Babs' corpus about a TOPIC via a focused, drift-resistant crawl of open-access databases. Body:… |
 | `learn-status` | R | Progress of a Background Learning session. Body: `{slug}`. Returns the live counters (kept / fetched / dropped / frontier / status / drift),… |
+| `ledger-tail` | R | Return the most recent provenance entries, oldest first within the window. Body: `{limit}` (default 50, max 1000). Read-only by design — there is… |
+| `ledger-verify` | R | Recompute the provenance ledger's hash chain and report whether it is intact. Records order and integrity only; timestamps are this machine's own… |
 | `lint-synthesis` | R | Synthesis / assembly-readiness pre-flight for a construct — the "is it safe to order + assemble?" check. Body: `{sequence \| id \| name,… |
 | `list-alignments` | R | Every sequencing alignment STORED on a library plasmid. Body: `{id\|name}`. |
 | `list-assembly-strategies` | R | The assembly chemistries `plan-chromosome-segments` can plan for, with the overlap sizes each one actually needs. Body: `{}`. |

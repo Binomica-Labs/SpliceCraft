@@ -14,6 +14,107 @@
 
 ---
 
+## [Unreleased]
+
+### New features
+
+- **A tamper-evident provenance ledger.** SpliceCraft now keeps an append-only
+  record of what changed, in `provenance/ledger.jsonl` inside your data
+  directory. Each entry carries the SHA-256 of the entry before it, so altering
+  or removing anything written earlier invalidates every hash after it and
+  shows up immediately. Every successful agent write is recorded, and Master
+  Delete records its human authorization before it wipes. Two read-only agent
+  endpoints, `ledger-verify` and `ledger-tail`, let a script check the chain and
+  read recent history.
+
+  **What it does and does not tell you.** It proves *order* and *integrity* —
+  that entries were written in this sequence and none has been altered since.
+  It does **not** prove *time*: every timestamp is your own machine's clock,
+  which you can set to anything. Anchoring the chain to a source outside the
+  machine, which is what would change that, is deliberately not built yet, and
+  the app never claims more than it measured — a test checks the wording.
+
+  Note that Master Delete still wipes the ledger along with everything else —
+  a clean slate with exceptions would not be a clean slate, and people wipe for
+  privacy. It hands you the final chain hash on the way out: those 64
+  characters commit to the whole history before the wipe, so they are worth
+  keeping somewhere else if the record matters to you.
+
+- **Agents can see and set much more of your configuration.** The settings an
+  agent can read and write went from 20 keys to 35, including the whole BABS
+  assistant configuration — which model it runs, the chat protocol, temperature,
+  recall and so on — plus the labware and protocol collections and the notebook
+  spellcheck dictionary.
+
+  Settings an agent may *not* write are now **visible instead of invisible**.
+  `get-settings` lists them with a reason: a credential, a network gate, a
+  retargeting setting, one owned by a dedicated endpoint, or internal
+  bookkeeping. For credentials it reports only whether one is configured,
+  never the value or its length. Asking to set one now explains why it is
+  refused and, where applicable, names the endpoint that does work — instead of
+  claiming the setting does not exist.
+
+  Your API keys and the online-search gates stay human-only, as before. Four
+  further keys joined them: arming the local model's tools, its write policy,
+  its system prompt, and auto-connecting to the OT-2. Each of those lets one
+  agent arm another and then let it act, which is the thing the gates exist to
+  prevent.
+
+### Bug fixes
+
+- **Domestication ignored enzymes your grammar told it to avoid.** A cloning
+  grammar lists the recognition sites that must not appear in a finished part,
+  but the codon optimizer scrubbed a separate global list instead — so with a
+  grammar declaring BsaI, Esp3I and BbsI, and an "avoid sites" list naming only
+  the first two, parts came out clean for two of the three and carried live BbsI
+  sites for the third. The app said nothing. Which answer you got depended on
+  which screen you used. The optimizer still scrubs your configured list (that
+  is your setting, and widening it silently would change DNA you may already
+  have ordered), but it now tells you exactly which of the grammar's enzymes the
+  list misses, and where those sites sit in the sequence it just built.
+  Isoschizomers are compared by recognition sequence, so BsmBI counts as
+  covering Esp3I rather than being reported as a gap.
+- **A grammar did not necessarily scrub what it cuts with.** If a custom
+  grammar's forbidden-site list left out its own enzyme — easy to do, since new
+  grammars start with that list empty — the domesticator fell back to the
+  Golden Braid defaults regardless of what the grammar actually cut with. A
+  grammar built on BbsI scrubbed BsaI and Esp3I, reported a clean part, and left
+  every BbsI site in place, to be cut during the very reaction the part was
+  designed for. A grammar's own enzymes are now always scrubbed, and an enzyme
+  name that is not in the catalog is reported rather than skipped in silence.
+- **Three settings skipped validation when loaded.** The OT-2 host and
+  auto-connect settings and the BABS learn slug were read and written but never
+  declared, so a corrupted value round-tripped instead of falling back to its
+  default.
+
+### Hardening
+
+- **A torn ledger write no longer destroys the entry after it.** If an append
+  was cut short — a crash, a full disk — the incomplete line had no newline at
+  its end, so the *next* entry was appended onto the fragment and the two
+  became one unreadable line. The entry being written was lost silently. A torn
+  fragment is now terminated before anything new is written, so an interrupted
+  append costs the entry it interrupted and nothing else.
+- **One crash no longer makes the ledger report tampering forever.** A torn
+  line was treated as evidence of alteration as soon as any further entry was
+  written past it, so a single unclean shutdown left the chain permanently
+  reading as broken. Verification now rests on the hash linkage between
+  well-formed entries — which is what actually detects an altered or deleted
+  record — and unreadable lines are reported alongside it instead of being
+  mistaken for forgery.
+- **The ledger no longer re-reads its whole history on every write.** Finding
+  the last entry read the entire file, so appending grew more expensive the
+  longer the record got, on the exact path that lengthens it.
+- **Concurrent writes can no longer fork the chain.** Two agent calls arriving
+  together could read the same last entry and both chain onto it. The result
+  would then be reported as corruption — the tool calling ordinary use
+  tampering.
+- **A forbidden-site report no longer misses sites in lowercase sequence.**
+  The scan is case-sensitive, so a lowercase CDS came back clean when it was
+  not.
+- Ledger entries with data that cannot be stored are now refused by name,
+  rather than failing deep inside with an unhelpful error.
+
 ## [1.3.28] — 2026-12-26
 
 ### Bug fixes

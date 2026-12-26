@@ -5667,15 +5667,22 @@ class TestSettingsEndpoints:
             self, http_server):
         # `linear_layout` was removed from the allowlist 2026-05-08
         # — flag is the only linear layout. Setting it through the
-        # agent now returns an "unknown key" error, NOT the choice-
-        # validator's "must be one of …" error.
+        # agent is refused, NOT run through the choice-validator's
+        # "must be one of …" error.
+        #
+        # [INV-249] changed the SHAPE of that refusal, deliberately: a key
+        # that exists but is not writable now answers 403 with a `reason`
+        # instead of 400 "unknown setting", which asserted the key did not
+        # exist when it does. The property this test guards — it is refused,
+        # and not by the value validator — is unchanged.
         base, token, _ = http_server
         status, payload = _http(
             f"{base}/set-setting", method="POST",
             body={"key": "linear_layout", "value": "flag"}, token=token,
         )
-        assert status == 400
-        assert "unknown" in payload["error"].lower()
+        assert status == 403
+        assert payload["reason"] == "internal"
+        assert "must be one of" not in payload["error"]
 
     def test_set_setting_bool_rejects_string(self, http_server):
         base, token, _ = http_server
@@ -6841,7 +6848,11 @@ class TestOnlineSearchGate:
         assert "allow_online_search" not in sc._AGENT_SETTINGS_ALLOWLIST
         r = sc._h_set_setting(
             None, {"key": "allow_online_search", "value": True})
-        assert r[1] == 400
+        # 403 + reason since [INV-249]; it was 400 "unknown setting", which
+        # told a caller the gate did not exist rather than that it is
+        # human-armed. The gate itself is unchanged — still not settable.
+        assert r[1] == 403
+        assert r[0]["reason"] == "egress"
 
     def test_armed_blast_calls_engine(self, monkeypatch):
         sc._set_setting("allow_online_search", True)

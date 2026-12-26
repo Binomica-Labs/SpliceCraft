@@ -252,6 +252,7 @@ only-include = [
     # CRISPR guide design: PAM scanning, guide triage, off-target search
     # within supplied sequences, cloning oligos.
     "splicecraft_crispr.py",
+    "splicecraft_ledger.py",
     # Bacterial regulatory-element scanners: sigma-70 promoters and
     # intrinsic (Rho-independent) terminators, both wrap-aware.
     "splicecraft_regulatory.py",
@@ -310,6 +311,7 @@ include = [
     # CRISPR guide design: PAM scanning, guide triage, off-target search
     # within supplied sequences, cloning oligos.
     "splicecraft_crispr.py",
+    "splicecraft_ledger.py",
     # Bacterial regulatory-element scanners: sigma-70 promoters and
     # intrinsic (Rho-independent) terminators, both wrap-aware.
     "splicecraft_regulatory.py",

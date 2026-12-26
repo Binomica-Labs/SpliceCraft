@@ -1505,11 +1505,63 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   BABS/robot keys — and names them in `kept_local_settings`. Those keys are
   outside the `set-setting` allowlist on purpose, and a whole-file restore
   used to be a way around that.
-- **Settings** — get-settings, set-setting (allowlisted toggles only;
-  a handful of settings — the Plasmidsaurus secret, the online-search
-  egress gate `allow_online_search` — are deliberately NOT in the
-  allowlist, so an agent can neither read nor flip them; those are
-  human-armed via the GUI Settings dialog);
+- **Provenance** — ledger-verify, ledger-tail (both read-only). An
+  append-only, hash-chained record of what changed: each entry carries the
+  SHA-256 of the one before it, so altering or removing any past entry
+  invalidates every hash after it. `ledger-verify` recomputes the chain and
+  answers `{chain_intact, n_entries, head, first_broken_seq, reason,
+  malformed_tail}`.
+
+  **It records order and integrity. It does not prove time.** Every `ts` is
+  the host machine's own clock, which that machine's owner can set. Anchoring
+  a timestamp to something outside the machine (RFC 3161, or committing the
+  head hash to a public ledger) is deliberately not built. Report a result as
+  "the chain is intact over N entries" and nothing stronger — a test holds a
+  deny-list of overclaiming words and checks the responses against it.
+
+  A torn final line (a crash mid-append) is reported as `malformed_tail` with
+  the chain still intact; a malformed line earlier is a broken chain.
+  Truncating the *tail* leaves a self-consistent chain — the only defence is a
+  `head` recorded somewhere outside the machine.
+
+  **There is deliberately no endpoint that appends an entry.** An actor that
+  can author its own ledger entries can author its own alibi. Entries are
+  written by the paths that mutate data: every successful agent write is
+  recorded at the dispatcher, and Master Delete records its human
+  authorization before wiping (returning that entry's hash, since the ledger
+  is wiped along with everything else — the clean slate has no exceptions).
+  See `[INV-250]`;
+- **Settings** — get-settings, set-setting. **Visibility and control are
+  separated.** `get-settings` returns three blocks: `settings` (every
+  agent-writable key with its value + default), `writable` (their names), and
+  `withheld` — every setting that exists and is *not* writable through this
+  door, each with a machine-readable `reason` and a short `detail`:
+
+  | `reason` | meaning | example keys |
+  |---|---|---|
+  | `credential` | a secret. Reported as `configured: true\|false` — **presence only, never the value, never its length** | `plasmidsaurus_client_secret`, `brave_search_api_key` |
+  | `egress` | arms a network capability; human-only so an agent cannot both arm the gate and make the call | `allow_online_search`, `searxng_base_url` |
+  | `target` | retargets where SpliceCraft connects or writes | `ot2_host`, `babs_home`, `hmm_db_path` |
+  | `dedicated_endpoint` | writable, just not here — the entry's `endpoint` field names the one that owns it | `active_parts_bin`, `hmm_db_active_id` |
+  | `internal` | session bookkeeping, not a preference | `last_seen_version` |
+
+  `set-setting` refuses a withheld key with **403** plus `reason`, naming the
+  key and (for `dedicated_endpoint`) the endpoint that does work. It no longer
+  answers "unknown setting", which used to say a key did not exist when it
+  did — and sent callers looking for another door, which is how a whole-file
+  restore became one (see the Backups note above).
+
+  Agent-writable coverage includes the full **BABS** configuration
+  (`babs_model`, `babs_agent_model`, `babs_agent_protocol` `auto|native|json`,
+  `babs_autonomy` `ask|auto|readonly|off`, `babs_system`, `babs_temp`,
+  `babs_recall`, `babs_show_think`, `babs_tools_enabled`,
+  `babs_model_collection`, `babs_learn_slug`), `ot2_autoconnect`, the labware
+  and protocol collections, and `experiments_custom_dict`. `babs_home` is
+  **not** writable — it is a filesystem root the app shells.
+
+  Every key in the hub's `_SETTINGS_SCHEMA` is either writable or explicitly
+  withheld; a test fails the build if one is neither, so a newly added setting
+  cannot silently become invisible to agents;
   get-feature-colors / set-feature-color (the per-feature-type render
   colour overrides).
 - **Experiments lab notebook** — list / get / create / update /

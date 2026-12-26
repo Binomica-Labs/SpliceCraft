@@ -716,7 +716,7 @@ class TestSecretExcludedFromAgentSurface:
         setter = sc._state._AGENT_HANDLERS["set-setting"][0]
         payload, status = setter(
             None, {"key": "plasmidsaurus_client_secret", "value": "leak"})
-        assert status == 400 and "unknown setting" in payload["error"]
+        assert status == 403 and payload["reason"] == "credential"
         assert sc._get_setting("plasmidsaurus_client_secret", "") != "leak"
 
 

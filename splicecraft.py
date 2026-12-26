@@ -1890,6 +1890,7 @@ _BLOB_ORPHAN_RETENTION_DAYS = 30            # prune quarantine after 30 days
 # upgrade-rollback restores blobs alongside the metadata that references
 # them). conftest monkeypatches this to a tmp path for every test.
 _state._PLASMID_BLOB_DIR = _state._DATA_DIR / _PLASMID_BLOB_DIR_NAME
+_state._PROVENANCE_DIR = _state._DATA_DIR / "provenance"
 
 
 def _plasmid_blob_dir() -> Path:
@@ -11665,6 +11666,8 @@ from splicecraft_cloning import (  # noqa: E402
     _entry_vector_acceptor_overhangs as _entry_vector_acceptor_overhangs,
     _build_synthesis_l0_fragment as _build_synthesis_l0_fragment,
     _gb_find_forbidden_hits as _gb_find_forbidden_hits,
+    _grammar_scrub_sites as _grammar_scrub_sites,
+    _grammar_scrub_divergence as _grammar_scrub_divergence,
     _gb_binding_region_advisory as _gb_binding_region_advisory,
     _grammar_position_by_type as _grammar_position_by_type,
     _grammar_position_overhangs as _grammar_position_overhangs,
@@ -31918,6 +31921,47 @@ def _perform_master_delete(app, *, sentinel) -> "dict[str, int | bool]":
         "errors":             0,
     }
 
+    # ── Attest the authorization BEFORE the wipe ([INV-250]) ─────────────
+    # The sentinel above proves a human went through the GUI confirmation;
+    # this records that fact into the provenance chain, and surfaces the
+    # resulting head hash.
+    #
+    # The ledger itself is then wiped with everything else, deliberately. The
+    # documented contract is a TRUE clean slate, and a wipe that quietly keeps
+    # a file is worse than one that does not — people wipe for privacy. So the
+    # app cannot both promise erasure and retain the evidence of it. What it
+    # CAN do is hand the human the 64 characters that commit to the entire
+    # prior history, before destroying it: anyone holding an earlier copy of
+    # the ledger can later check it still leads here. `master_delete_head` is
+    # returned in the summary so the success modal can show it.
+    #
+    # Attested ONLY when a ledger already exists. With no prior chain there is
+    # nothing to commit to — the head would be the genesis sentinel, which
+    # carries no information — and creating the file purely to delete it would
+    # make "wipe an already-empty data dir" report a directory removed, which
+    # reads as "there was still data here". An empty slate stays a no-op.
+    summary["master_delete_head"] = ""      # type: ignore[assignment]
+    try:
+        import splicecraft_ledger as _ledger
+        if _ledger.ledger_path().exists():
+            _entry = _ledger.append(
+                "masterdelete.authorized",
+                actor="human",
+                target=str(_state._DATA_DIR or ""),
+                meta={"authorized_via": "gui-confirmation",
+                      "chain_head_before_wipe": _ledger.head_hash()},
+            )
+            summary["master_delete_head"] = str(  # type: ignore[assignment]
+                _entry.get("hash") or "")
+            _log.warning("master-delete authorized; ledger head %s",
+                         summary["master_delete_head"])
+        else:
+            _log.info("master-delete: no provenance chain to attest")
+    except Exception:  # noqa: BLE001 - attestation must never block the wipe
+        # A user who asked for erasure gets erasure even if the record of the
+        # request cannot be written. Logged, not raised.
+        _log.exception("master-delete: could not record authorization")
+
     _log_event(
         "masterdelete.start",
         data_dir=str(_state._DATA_DIR or ""),
@@ -50337,6 +50381,14 @@ _SETTINGS_SCHEMA: "dict[str, tuple[tuple, object]]" = {
     # model is heavier. "chat" (or "same"/"off") = always use the chat model; a
     # concrete name pins that model. Chat prose is unaffected either way.
     "babs_agent_model":        ((str,),                ""),
+    # Three keys the tree reads and writes but that were never declared here,
+    # so they skipped load-time type coercion entirely while every sibling
+    # setting got it ([INV-249]). `_validate_settings` passes unknown keys
+    # through for forward-compat, which is why the omission was invisible: a
+    # corrupt value round-tripped instead of falling back to its default.
+    "babs_learn_slug":         ((str,),                ""),
+    "ot2_host":                ((str,),                ""),
+    "ot2_autoconnect":         ((bool,),               False),
     # How agent turns use tools (2026-09-21): "auto" = native Ollama tool calls
     # when the model advertises the "tools" capability, else one JSON action per
     # step under a structured-output schema; "native"/"json" pin either one.
@@ -51934,6 +51986,8 @@ from splicecraft_dataaccess import (  # noqa: E402
 # (never a genome-wide claim), and the annealed oligo pair that clones a guide
 # into a Type IIS guide vector. See `splicecraft_crispr`'s module docstring for
 # what it deliberately does NOT model. [INV-198]
+import splicecraft_ledger as _ledger  # noqa: E402
+
 from splicecraft_crispr import (  # noqa: E402
     _CAS_VARIANTS as _CAS_VARIANTS,
     _cas_variant as _cas_variant,
@@ -52864,6 +52918,37 @@ def _forbidden_sites_label() -> str:
     names = _get_setting("codon_forbidden_enzymes", ["BsaI"])
     n = len(names) if isinstance(names, list) else 0
     return f"Avoid sites ({n})"
+
+
+def _notify_grammar_scrub_divergence(app, scrub_sites: dict, seq: str) -> None:
+    """Warn when the ACTIVE grammar requires a recognition site that the
+    global ``codon_forbidden_enzymes`` scrub list does not cover ([INV-248]).
+
+    The two 'Avoid sites' surfaces (Mutagenize, Synthesis) optimize against a
+    GLOBAL enzyme list that knows nothing about the selected grammar, while
+    every cloning surface reads the grammar's own `forbidden_sites`. Which
+    answer you get depends on the door you walked through. This does not
+    reconcile them — it refuses to let the gap stay silent, per [INV-232].
+
+    Safe to call from a worker thread (the usual case) or the UI thread."""
+    try:
+        gid = _get_setting("active_grammar", "gb_l0")
+        div = _grammar_scrub_divergence(
+            _all_grammars().get(gid), scrub_sites, seq)
+    except Exception:  # noqa: BLE001 - an advisory must never break optimize
+        _log.exception("grammar/scrub divergence check failed")
+        return
+    if div.get("aligned", True) or not div.get("summary"):
+        return
+    _log.warning("INV-248 divergence: %s", div["summary"])
+    try:
+        app.call_from_thread(app.notify, div["summary"],
+                             severity="warning", timeout=12)
+    except RuntimeError:
+        # Already on the app thread — `call_from_thread` refuses that.
+        app.notify(div["summary"], severity="warning", timeout=12)
+    except Exception:  # noqa: BLE001 - app may be shutting down
+        _log.exception("grammar/scrub divergence notify failed")
 
 
 def _open_forbidden_sites_picker(screen, button_id: str) -> None:
@@ -79500,8 +79585,11 @@ class OperonCureModal(_OneShotDismissScreen, ModalScreen):
                  *, locked: "list[dict] | None" = None) -> None:
         super().__init__()
         self._seq = seq
-        self._forbidden = (grammar.get("forbidden_sites")
-                           or _GB_DOMESTICATION_FORBIDDEN)
+        # Scrub what the grammar CUTS with, not only what it declares — the
+        # manual-cure picker must offer the same site set the designer refused
+        # on, or the user cures everything it lists and the part still
+        # self-cuts ([INV-248]).
+        self._forbidden, _ = _grammar_scrub_sites(grammar)
         self._locked = list(locked or [])
         # Precompute the valid single-base fixes for each fixable site once.
         self._options: "list[tuple[dict, list[dict]]]" = []
@@ -80386,12 +80474,19 @@ class SynthesisScreen(_OneShotDismissScreen, Screen):
     @work(thread=True, exclusive=True, group="synthesis_protein_optimize")
     def _optimize_to_dna_worker(self, body: str, raw: dict,
                                   name: str, stops: int) -> None:
-        """Off-thread codon-optimize + BsaI site-scrub (mirrors Mutato's
-        `_optimize_worker`)."""
+        """Off-thread codon-optimize + forbidden-site scrub (mirrors Mutato's
+        `_optimize_worker`).
+
+        The scrub set is the GLOBAL `codon_forbidden_enzymes` setting, not the
+        active grammar's `forbidden_sites` — see [INV-248]. That is left as it
+        is (this CDS is not necessarily an L0 part, and silently unioning would
+        change the DNA of an unchanged request), but any enzyme the grammar
+        requires and this list misses is now REPORTED with its positions."""
         try:
             cds = _codon_optimize(body, raw, stops=stops)
-            cds, fixes = _codon_fix_sites(cds, body, raw,
-                                          sites=_codon_forbidden_sites())
+            scrub = _codon_forbidden_sites()
+            cds, fixes = _codon_fix_sites(cds, body, raw, sites=scrub)
+            _notify_grammar_scrub_divergence(self.app, scrub, cds)
         except Exception as exc:
             _log.exception("Synthesis: protein → DNA optimize failed")
             self.app.call_from_thread(
@@ -97357,10 +97452,15 @@ class MutagenizeModal(ModalScreen):
         entry_counter = getattr(self.app, "_record_load_counter", 0)
         try:
             cds = _codon_optimize(aa, codon_raw, stops=stops)
+            # Scrub set is the GLOBAL setting, not the active grammar's
+            # `forbidden_sites`; the gap is reported, not silently closed
+            # ([INV-248]).
+            scrub = _codon_forbidden_sites()
             cds, fixes = _codon_fix_sites(
                 cds, aa, codon_raw,
-                sites=_codon_forbidden_sites(),
+                sites=scrub,
             )
+            _notify_grammar_scrub_divergence(self.app, scrub, cds)
         except Exception as exc:
             _log.exception("Mutagenize: optimize failed")
             self.app.call_from_thread(self._on_optimize_failed, str(exc))
@@ -107355,7 +107455,10 @@ from splicecraft_agent import (  # noqa: E402  (registers endpoints into _state.
     _settings_validator_collection_name as _settings_validator_collection_name,
     _settings_validator_grammar_id as _settings_validator_grammar_id,
     _AGENT_SETTINGS_ALLOWLIST as _AGENT_SETTINGS_ALLOWLIST,
+    _AGENT_SETTINGS_WITHHELD as _AGENT_SETTINGS_WITHHELD,
     _h_get_settings as _h_get_settings,
+    _h_ledger_verify as _h_ledger_verify,
+    _h_ledger_tail as _h_ledger_tail,
     _h_set_setting as _h_set_setting,
     _parts_bin_entry_summary as _parts_bin_entry_summary,
     _h_list_parts as _h_list_parts,
@@ -120076,6 +120179,27 @@ class _AgentRequestHandler(http.server.BaseHTTPRequestHandler):
             _log_event(
                 event_name, endpoint=path_part, status=status,
             )
+            # Provenance ([INV-250]). Recorded HERE, at the one dispatch point
+            # every agent write passes through, rather than in each handler —
+            # a record a caller has to remember to write is a record that is
+            # missing exactly when someone had a reason not to write it.
+            #
+            # Successful writes only: this is a provenance chain for what the
+            # data IS, not an intrusion log. A refused call changed nothing,
+            # and `agent.write.failed` is already in the event log above.
+            #
+            # The ledger is append-only and best-effort: a failure to record
+            # must never change the response the agent already received.
+            if 200 <= status < 300:
+                try:
+                    _ledger.append(
+                        f"agent.{path_part}",
+                        actor="agent",
+                        meta={"endpoint": path_part, "status": status},
+                    )
+                except Exception:  # noqa: BLE001 - never break a served response
+                    _log.exception(
+                        "ledger: could not record agent write %s", path_part)
 
 
 class _AgentAPIServer(ThreadingMixIn, http.server.HTTPServer):

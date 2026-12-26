@@ -518,6 +518,21 @@ annealing arm's Tm, hairpins and dimers on the full tailed oligos, every
 product with its size including the tails — and every Tm-reporting primer
 endpoint takes a `tm_profile` (`benchling_compatible` reads the same oligo on
 Benchling's scale, ~4–5 °C lower; `list-tm-profiles` gives the conditions).
+A **tamper-evident provenance ledger** records every successful agent write to
+an append-only hash chain (`provenance/ledger.jsonl` in your data directory):
+each entry carries the SHA-256 of the one before it, so altering or removing
+anything written earlier shows up immediately. `ledger-verify` recomputes the
+chain; `ledger-tail` reads recent history. It proves **order and integrity, not
+time** — every timestamp is your own machine's clock, not anchored to anything
+outside it, and the app never claims more than that. There is deliberately no
+endpoint that writes an entry: an actor that can author its own ledger entries
+can author its own alibi. Master Delete records its human authorization before
+wiping, and hands back the final chain hash on the way out — the ledger is
+erased with everything else, because a clean slate with exceptions is not one.
+`get-settings` likewise now reports the settings an agent may **not** write,
+with the reason (credential, network gate, retargeting, dedicated endpoint, or
+internal) — for a credential it reports only whether one is configured, never
+its value.
 `--agent --read-only` attaches **alongside a running GUI** — every read answers,
 every write returns 409 naming the process holding the lock, and nothing on
 disk changes (`status` reports `read_only` and that PID, so a UI can grey out

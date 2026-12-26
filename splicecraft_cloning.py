@@ -5168,6 +5168,218 @@ def _gb_find_forbidden_hits(
     return out
 
 
+def _grammar_scrub_sites(
+    grammar: "dict | None",
+    *,
+    floor: "dict[str, str] | None" = None,
+) -> "tuple[dict[str, str], list[str]]":
+    """Return ``({enzyme: recognition}, warnings)`` — every Type IIS site that
+    must be ABSENT from a part domesticated under *grammar*.
+
+    THE RULE: **a grammar always scrubs what it cuts with.** Its declared
+    ``forbidden_sites`` is a FLOOR, not the whole answer — the grammar's own
+    ``enzyme`` (the current cut) and ``level_up_enzyme`` (which releases the
+    part one level up) are force-added whenever that map leaves them out. A
+    retained site for the assembly enzyme is cut during the very reaction the
+    part was designed for, so it must be cured, never merely tolerated: the
+    same rule, for the same reason, as `_scrub_gb_design` force-adding its
+    assembly enzyme to the cure set.
+
+    This exists because the two halves of a grammar are authored differently
+    and so could disagree. The enzymes are picked from the catalog; the
+    ``forbidden_sites`` map is free text typed into the grammar editor, and an
+    empty dict in a freshly scaffolded one. The half nobody checked was the
+    half that decided what got scrubbed. An absent or empty map fell back to
+    the Golden Braid default (BsaI + Esp3I) whatever the grammar actually cut
+    with — so a custom grammar on BbsI scrubbed BsaI and Esp3I, reported a
+    clean part, and left every ``GAAGAC`` in place, to be cut mid-reaction at
+    the bench with nothing in the app having said a word. See ``[INV-248]``.
+
+    The merge is strictly ADDITIVE: never fewer sites than the grammar
+    declared, so no design that scrubbed a site before stops scrubbing it now.
+    The *floor* is applied only to a grammar that declares nothing at all —
+    an under-specified grammar keeps its historical scrub set AND gains its
+    own enzymes, which is the conservative direction when the author has not
+    said what they meant.
+
+    Enzymes are de-duplicated by RECOGNITION, not by name: BbsI/BpiI (like
+    Esp3I/BsmBI) are one site under two labels, and reporting the same base
+    twice would describe it two contradictory ways — the rule
+    ``_synthesis_lint`` already applies to isoschizomers.
+
+    An enzyme name that does not resolve in the catalog is reported in
+    *warnings* rather than skipped in silence, because a typo'd enzyme
+    otherwise finds no sites and reads as a clean part (``[INV-172]``).
+    """
+    g = grammar if isinstance(grammar, dict) else {}
+    label = str(g.get("name") or g.get("id") or "?")
+    sites: dict[str, str] = {}
+    declared = g.get("forbidden_sites")
+    if isinstance(declared, dict):
+        for name, site in declared.items():
+            if (isinstance(name, str) and name.strip()
+                    and isinstance(site, str) and site.strip()):
+                sites[name.strip()] = site.strip().upper()
+    if not sites:
+        sites = dict(_GB_DOMESTICATION_FORBIDDEN if floor is None else floor)
+    warnings: list[str] = []
+    try:
+        catalog = _state._all_enzymes_hook() or {}
+    except Exception:  # noqa: BLE001 - a missing catalog must not lose the floor
+        _log.exception("_grammar_scrub_sites: enzyme catalog unavailable")
+        catalog = {}
+        warnings.append(
+            "Enzyme catalog unavailable — this grammar's own enzymes could "
+            "not be checked against its forbidden-site list.")
+    covered = set(sites.values())
+    for key in ("enzyme", "level_up_enzyme"):
+        raw = g.get(key)
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        name = raw.strip()
+        if name in sites:
+            continue
+        ent = catalog.get(name)
+        if not ent:
+            if catalog:
+                warnings.append(
+                    f"Grammar {label} cuts with {name!r}, which is not in the "
+                    f"enzyme catalog — its sites cannot be scrubbed from the "
+                    f"part. Check the grammar's spelling, or add {name!r} as "
+                    f"a custom enzyme.")
+            continue
+        try:
+            site = str(ent[0] or "").strip().upper()
+        except (TypeError, IndexError, KeyError):
+            site = ""
+        if not site or site in covered:
+            continue
+        sites[name] = site
+        covered.add(site)
+        warnings.append(
+            f"Grammar {label} cuts with {name} ({site}) but does not list it "
+            f"under forbidden sites — scrubbing it anyway, because a retained "
+            f"{name} site is cut during the assembly this part is designed "
+            f"for.")
+    return sites, warnings
+
+
+def _grammar_scrub_divergence(
+    grammar: "dict | None",
+    scrub_sites: "dict[str, str] | None",
+    seq: str = "",
+    *,
+    circular: bool = False,
+) -> dict:
+    """What the active grammar REQUIRES that *scrub_sites* does not cover.
+
+    SpliceCraft holds two unreconciled answers to "what must be absent from
+    this DNA". The cloning surfaces read the grammar's own `forbidden_sites`
+    (`_design_gb_primers`, `_design_operon_soe_primers`,
+    `_build_synthesis_l0_fragment`, `OperonCureModal`). The codon-optimize
+    surfaces read `_codon_forbidden_sites()` — the GLOBAL persisted
+    ``codon_forbidden_enzymes`` list, default ``["BsaI"]``, which has no idea
+    which grammar is selected. So whether a grammar's declaration is enforced
+    depends on which door the user walked through, and nothing ever compared
+    the two. See ``[INV-248]``.
+
+    The separation is defensible — a codon-optimized CDS is not always an L0
+    part — so this does NOT union the sets and does NOT change the returned
+    DNA: the same request must keep returning the same bases to someone who
+    has already ordered the gene. It makes the divergence VISIBLE instead,
+    which is the ``[INV-232]`` contract (scan unasked, repair only on opt-in):
+    a hazard nobody mentions reads as a clean construct.
+
+    **Coverage is compared by RECOGNITION, never by name**, and a site covers
+    its own reverse complement because `_gb_find_forbidden_hits` scans both
+    strands of every listed site. Without that rule the comparison is a
+    false-alarm generator: a user whose setting lists **BsmBI** and whose
+    grammar declares **Esp3I** has one ``CGTCTC`` under two labels, fully
+    covered, and a name diff would report it missing. Same rule as
+    `_grammar_scrub_sites` and `_synthesis_lint`.
+
+    When *seq* is given, each missing enzyme carries the 1-based `positions`
+    it actually occurs at, so the warning names the damage rather than only
+    the discrepancy — "BbsI is not in your scrub list" is an abstraction, "and
+    there are two GAAGAC sites at +543 and +2682" is the bug.
+    """
+    g = grammar if isinstance(grammar, dict) else {}
+    required: dict[str, str] = {}
+    declared = g.get("forbidden_sites")
+    if isinstance(declared, dict):
+        for name, site in declared.items():
+            if (isinstance(name, str) and name.strip()
+                    and isinstance(site, str) and site.strip()):
+                required[name.strip()] = site.strip().upper()
+    have: dict[str, str] = {}
+    if isinstance(scrub_sites, dict):
+        for name, site in scrub_sites.items():
+            if (isinstance(name, str) and name.strip()
+                    and isinstance(site, str) and site.strip()):
+                have[name.strip()] = site.strip().upper()
+    covered: set[str] = set()
+    for site in have.values():
+        covered.add(site)
+        try:
+            covered.add(_rc(site))
+        except (KeyError, TypeError, ValueError):
+            pass
+    missing: list[dict] = []
+    for name, site in required.items():
+        if site in covered:
+            continue
+        hit = {"enzyme": name, "site": site, "positions": []}
+        if seq:
+            # UPPERCASE first: `_gb_find_forbidden_hits` does a bare
+            # `seq.find()`, so a lowercase CDS scans clean and this would
+            # report "no sites present" on a sequence full of them. Every
+            # caller inside the domesticator happens to pass uppercase; this
+            # helper takes a sequence from outside and cannot assume it.
+            seq = seq.upper()
+            hit["positions"] = [
+                p + 1 for _n, _s, p in _gb_find_forbidden_hits(
+                    seq if not circular else seq + seq[:max(0, len(site) - 1)],
+                    sites={name: site})
+                if p < len(seq)
+            ]
+        missing.append(hit)
+    required_recognitions: set[str] = set()
+    for site in required.values():
+        required_recognitions.add(site)
+        try:
+            required_recognitions.add(_rc(site))
+        except (KeyError, TypeError, ValueError):
+            pass
+    extra = [{"enzyme": n, "site": s} for n, s in have.items()
+             if s not in required_recognitions]
+    missing.sort(key=lambda d: d["enzyme"])
+    extra.sort(key=lambda d: d["enzyme"])
+    label = str(g.get("name") or g.get("id") or "")
+    summary = ""
+    if missing:
+        bits = []
+        for m in missing:
+            where = (f" at +{', +'.join(str(p) for p in m['positions'][:6])}"
+                     if m["positions"] else "")
+            bits.append(f"{m['enzyme']} ({m['site']}){where}")
+        found = sum(len(m["positions"]) for m in missing)
+        summary = (
+            f"Grammar {label} requires {', '.join(bits)}, which the codon "
+            f"scrub list does not cover"
+            + (f" — {found} site(s) present in this sequence." if found
+               else ". No sites are present here, but the next sequence may "
+                    "carry one.")
+        )
+    return {
+        "grammar_id": str(g.get("id") or ""),
+        "grammar_name": label,
+        "aligned": not missing,
+        "missing": missing,
+        "extra": extra,
+        "summary": summary,
+    }
+
+
 def _gb_binding_region_advisory(
     mutations: list[str],
     insert_len: int,
@@ -5279,7 +5491,11 @@ def _design_gb_primers(
             "mutations": [],
         }
     pos_label, oh5, oh3 = pos_spec.get("name", "?"), pos_spec.get("oh5", ""), pos_spec.get("oh3", "")
-    forbidden_sites = g.get("forbidden_sites", _GB_DOMESTICATION_FORBIDDEN) or _GB_DOMESTICATION_FORBIDDEN
+    # A grammar scrubs what it CUTS with — its declared `forbidden_sites` is a
+    # floor, and its own enzymes are force-added when that map omits them
+    # ([INV-248]). `_grammar_scrub_warnings` is surfaced to the user below,
+    # once `design_warnings` exists.
+    forbidden_sites, _grammar_scrub_warnings = _grammar_scrub_sites(g)
     coding_types = set(g.get("coding_types", []) or _GB_CODING_PART_TYPES)
     enzyme_pad = g.get("pad", _GB_PAD)
     enzyme_site = g.get("site", _GB_L0_ENZYME_SITE)
@@ -5328,7 +5544,7 @@ def _design_gb_primers(
     mutations: list[str] = []
     # Non-fatal design notes (the caller renders them next to the primers).
     # Distinct from `error`, which means nothing was designed at all.
-    design_warnings: list[str] = []
+    design_warnings: list[str] = list(_grammar_scrub_warnings)
     initial_hits = _gb_find_forbidden_hits(insert, sites=forbidden_sites)
     if initial_hits:
         hit_str = ", ".join(
@@ -5923,7 +6139,12 @@ def _build_synthesis_l0_fragment(
             ext = (e5, e3)
     fragment = _simulate_primed_amplicon(
         seq, cat5, cat3, grammar=g, part_type=part_type, entry_overhangs=ext)
-    forbidden = g.get("forbidden_sites") or {}
+    # Same rule as the domesticator: scrub what the grammar CUTS with, never
+    # only what it happens to declare ([INV-248]). The old `or {}` fallback
+    # was the worst of the three — a grammar that declared nothing scanned
+    # for NOTHING here, so an internal site of the assembly enzyme itself was
+    # reported as a clean fragment.
+    forbidden, _ = _grammar_scrub_sites(g)
     # Scan the CLONED region (everything between the two intended Type IIS
     # tails), NOT the raw insert — a forbidden site can straddle a fusion
     # junction (e.g. the AATG overhang + a GTCTC insert start = a BsaI GGTCTC)
@@ -6006,7 +6227,10 @@ def _design_operon_soe_primers(
     n = len(operon_seq)
     if n < 40:
         return {"error": f"Operon is too short ({n} bp) for SOE domestication."}
-    forbidden = dict(grammar.get("forbidden_sites") or _GB_DOMESTICATION_FORBIDDEN)
+    # The grammar's own enzymes are force-added when its declared map omits
+    # them ([INV-248]) — on a CATASTROPHIC-class path an unscrubbed assembly
+    # site is a cured operon that still self-cuts in the one-pot reaction.
+    forbidden, _grammar_scrub_warnings = _grammar_scrub_sites(grammar)
     if extra_enzymes:
         # Merge user-requested cloning enzymes (EcoRI / KpnI / …) into the
         # forbidden set, resolved against the merged built-in + custom catalog.
@@ -6118,7 +6342,7 @@ def _design_operon_soe_primers(
     #    Window = cluster span ± overlap_arm (clamped); the fwd primer IS the
     #    cured window, the rev its reverse-complement → a fully-complementary
     #    SOE overlap that anneals during the assembly PCR.
-    warnings = list(scrub.get("warnings") or [])
+    warnings = list(_grammar_scrub_warnings) + list(scrub.get("warnings") or [])
     for j, cl in enumerate(clusters, start=2):
         ws = max(0, cl[0] - overlap_arm)
         we = min(n, cl[-1] + 1 + overlap_arm)

@@ -11496,3 +11496,289 @@ class TestAtgOverhangOnANonAtgRegion:
             f"{len(frags)} fragments — the amplicon carries an extra "
             f"{self._grammar()['enzyme']} site formed at the overhang↔insert "
             f"junction, so the digest releases the wrong part")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# [INV-248] — a grammar scrubs what it CUTS with
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _clean_template(n: int = 1200, seed: int = 0xBB51) -> str:
+    """Random ACGT with every Type IIS site this suite cares about removed."""
+    rng = random.Random(seed)
+    seq = "".join(rng.choice("ACGT") for _ in range(n))
+    for site, repl in (("GGTCTC", "GCTGTC"), ("GAGACC", "GACCGA"),
+                       ("CGTCTC", "CGACTC"), ("GAGACG", "GAGACT"),
+                       ("GAAGAC", "GAATAC"), ("GTCTTC", "GTCATC")):
+        seq = seq.replace(site, repl)
+    return seq
+
+
+def _bbsi_grammar(**over) -> dict:
+    """A custom L0 grammar that cuts with BbsI and declares NOTHING forbidden.
+
+    This is exactly what the grammar editor scaffolds (`forbidden_sites: {}`)
+    and what the agent validator accepts — the shape behind [INV-248]."""
+    g = {
+        "id": "test_bbsi_l0", "name": "Test BbsI L0",
+        "enzyme": "BbsI", "level_up_enzyme": "BsaI",
+        "site": "GAAGAC", "spacer": "AA", "pad": "GCGC",
+        "forbidden_sites": {},
+        "positions": [
+            {"name": "CDS", "type": "CDS", "oh5": "AATG", "oh3": "GCTT"},
+            {"name": "PROM", "type": "PROM", "oh5": "GGAG", "oh3": "AATG"},
+        ],
+        "coding_types": ["CDS"],
+    }
+    g.update(over)
+    return g
+
+
+class TestGrammarScrubSites:
+    """The merge rule itself."""
+
+    def test_own_enzyme_force_added_when_grammar_declares_nothing(self):
+        sites, warns = sc._grammar_scrub_sites(_bbsi_grammar())
+        assert sites.get("BbsI") == "GAAGAC", sites
+        assert any("BbsI" in w for w in warns), warns
+
+    def test_floor_is_never_reduced(self):
+        """Strictly additive — the historical default survives the merge."""
+        sites, _ = sc._grammar_scrub_sites(_bbsi_grammar())
+        for name, site in sc._GB_DOMESTICATION_FORBIDDEN.items():
+            assert sites.get(name) == site, (name, sites)
+
+    def test_declared_sites_are_kept(self):
+        g = _bbsi_grammar(forbidden_sites={"SapI": "GCTCTTC"})
+        sites, _ = sc._grammar_scrub_sites(g)
+        assert sites["SapI"] == "GCTCTTC"
+        assert sites.get("BbsI") == "GAAGAC"
+
+    def test_isoschizomer_not_listed_twice(self):
+        """BbsI and BpiI are one GAAGAC — reporting both describes one base
+        two ways, the rule `_synthesis_lint` already uses."""
+        g = _bbsi_grammar(forbidden_sites={"BpiI": "GAAGAC"})
+        sites, _ = sc._grammar_scrub_sites(g)
+        assert [n for n, s in sites.items() if s == "GAAGAC"] == ["BpiI"], sites
+
+    def test_unknown_enzyme_warns_instead_of_silently_skipping(self):
+        g = _bbsi_grammar(enzyme="Bbs1")          # typo: digit, not letter
+        sites, warns = sc._grammar_scrub_sites(g)
+        assert "Bbs1" not in sites
+        assert any("Bbs1" in w and "catalog" in w for w in warns), warns
+
+    @pytest.mark.parametrize("gid", ["gb_l0", "moclo_plant"])
+    def test_builtin_grammars_unchanged_and_quiet(self, gid):
+        """Back-compat: a grammar that already declares its own enzymes gets
+        exactly what it declared, and says nothing."""
+        g = sc._all_grammars().get(gid)
+        if g is None:
+            pytest.skip(f"no built-in grammar {gid!r}")
+        sites, warns = sc._grammar_scrub_sites(g)
+        assert sites == {k: v.upper() for k, v in g["forbidden_sites"].items()}
+        assert warns == []
+
+    def test_missing_grammar_falls_back_to_the_default(self):
+        sites, warns = sc._grammar_scrub_sites(None)
+        assert sites == dict(sc._GB_DOMESTICATION_FORBIDDEN)
+        assert warns == []
+
+
+class TestDesignerScrubsTheGrammarsOwnEnzyme:
+    """The defect as the user meets it: an internal site of the assembly
+    enzyme must never pass as a clean part."""
+
+    def test_internal_assembly_site_is_caught(self):
+        tpl = _clean_template()
+        planted = tpl[:300] + "GAAGAC" + tpl[306:]          # internal BbsI
+        r = sc._design_gb_primers(planted, 100, 600, "PROM",
+                                  grammar=_bbsi_grammar())
+        # Non-coding ⇒ no synonymous repair is possible, so the design must be
+        # REFUSED and must name the enzyme. Pre-fix this returned primers.
+        assert "error" in r, r.keys()
+        assert "BbsI" in r["error"], r["error"]
+
+    def test_clean_insert_still_designs(self):
+        tpl = _clean_template()
+        r = sc._design_gb_primers(tpl, 100, 600, "PROM",
+                                  grammar=_bbsi_grammar())
+        assert "error" not in r, r.get("error")
+        assert r["fwd_full"] and r["rev_full"]
+
+    def test_the_warning_reaches_the_caller(self):
+        tpl = _clean_template()
+        r = sc._design_gb_primers(tpl, 100, 600, "PROM",
+                                  grammar=_bbsi_grammar())
+        assert any("BbsI" in w for w in r.get("warnings", [])), r.get("warnings")
+
+
+class TestSynthesisFragmentScansTheGrammarsOwnEnzyme:
+    """`_build_synthesis_l0_fragment` had the worst fallback of the three —
+    `or {}` meant a grammar declaring nothing scanned for nothing."""
+
+    def test_internal_assembly_site_is_reported(self):
+        body = _clean_template(600)
+        body = body[:200] + "GAAGAC" + body[206:]
+        out = sc._build_synthesis_l0_fragment(
+            body, "AATG", "GCTT", grammar=_bbsi_grammar(), part_type="CDS")
+        names = {s.get("enzyme") for s in (out.get("internal_sites") or [])}
+        assert "BbsI" in names, out.get("internal_sites")
+
+    def test_clean_body_reports_nothing(self):
+        body = _clean_template(600)
+        out = sc._build_synthesis_l0_fragment(
+            body, "AATG", "GCTT", grammar=_bbsi_grammar(), part_type="CDS")
+        assert not (out.get("internal_sites") or [])
+
+
+class TestGrammarScrubDivergence:
+    """[INV-248] part two — the codon-optimize surfaces scrub against a GLOBAL
+    setting that knows nothing about the selected grammar. The sets are not
+    unioned (that would change the DNA of an unchanged request); the gap is
+    reported."""
+
+    # The user's real configuration, which is what made this visible:
+    # setting lists BsmBI, grammar declares Esp3I — ONE CGTCTC, two labels.
+    _REAL_SCRUB = {"BsaI": "GGTCTC", "BsmBI": "CGTCTC",
+                   "EcoRI-HF": "GAATTC", "KpnI-HF": "GGTACC"}
+    _REAL_GRAMMAR = {
+        "id": "gb_l0_bbsi", "name": "Golden Braid L0 (BbsI-clean)",
+        "enzyme": "Esp3I", "level_up_enzyme": "BsaI",
+        "forbidden_sites": {"BsaI": "GGTCTC", "Esp3I": "CGTCTC",
+                            "BbsI": "GAAGAC"},
+    }
+
+    def test_isoschizomer_is_not_reported_missing(self):
+        """BsmBI in the setting COVERS Esp3I in the grammar. A name-based diff
+        would false-alarm here, which is why coverage is by recognition."""
+        d = sc._grammar_scrub_divergence(self._REAL_GRAMMAR, self._REAL_SCRUB)
+        assert [m["enzyme"] for m in d["missing"]] == ["BbsI"], d["missing"]
+
+    def test_the_real_configuration_diverges_on_bbsi(self):
+        d = sc._grammar_scrub_divergence(self._REAL_GRAMMAR, self._REAL_SCRUB)
+        assert d["aligned"] is False
+        assert "BbsI" in d["summary"] and "GAAGAC" in d["summary"]
+
+    def test_positions_are_reported_not_just_the_discrepancy(self):
+        seq = _clean_template(600)
+        seq = seq[:120] + "GAAGAC" + seq[126:]
+        d = sc._grammar_scrub_divergence(
+            self._REAL_GRAMMAR, self._REAL_SCRUB, seq)
+        miss = [m for m in d["missing"] if m["enzyme"] == "BbsI"][0]
+        assert 121 in miss["positions"], miss
+        assert "+121" in d["summary"], d["summary"]
+
+    def test_reverse_complement_counts_as_covered(self):
+        """`_gb_find_forbidden_hits` scans both strands of every listed site,
+        so a scrub entry holding the RC covers the forward recognition."""
+        g = {"id": "g", "forbidden_sites": {"BbsI": "GAAGAC"}}
+        d = sc._grammar_scrub_divergence(g, {"X": sc._rc("GAAGAC")})
+        assert d["aligned"] is True, d["missing"]
+
+    def test_aligned_when_the_setting_covers_the_grammar(self):
+        g = {"id": "gb_l0", "forbidden_sites": {"BsaI": "GGTCTC",
+                                                "Esp3I": "CGTCTC"}}
+        d = sc._grammar_scrub_divergence(g, self._REAL_SCRUB)
+        assert d["aligned"] is True and d["summary"] == ""
+
+    def test_extra_setting_enzymes_are_reported_separately(self):
+        d = sc._grammar_scrub_divergence(self._REAL_GRAMMAR, self._REAL_SCRUB)
+        assert {e["enzyme"] for e in d["extra"]} == {"EcoRI-HF", "KpnI-HF"}
+
+    def test_no_grammar_is_not_a_divergence(self):
+        d = sc._grammar_scrub_divergence(None, self._REAL_SCRUB)
+        assert d["aligned"] is True and d["missing"] == []
+
+    def test_empty_scrub_list_reports_every_declared_site(self):
+        """`codon_forbidden_enzymes: []` means 'scrub nothing' — with a
+        grammar selected that is the loudest case, not the quietest."""
+        d = sc._grammar_scrub_divergence(self._REAL_GRAMMAR, {})
+        assert {m["enzyme"] for m in d["missing"]} == {"BsaI", "Esp3I", "BbsI"}
+
+    def test_the_dna_is_never_changed_by_the_check(self):
+        """The whole point: this reports, it does not repair."""
+        seq = _clean_template(300)
+        seq = seq[:60] + "GAAGAC" + seq[66:]
+        before = seq
+        sc._grammar_scrub_divergence(self._REAL_GRAMMAR, self._REAL_SCRUB, seq)
+        assert seq == before
+
+
+class TestGrammarScrubDivergenceIsWiredIn:
+    """A correct helper nobody calls is the [INV-199] write-only shape. These
+    pin that both codon-optimize doors actually reach it."""
+
+    class _FakeApp:
+        def __init__(self):
+            self.notified = []
+
+        def notify(self, msg, severity="information", timeout=None):
+            self.notified.append((msg, severity))
+
+        def call_from_thread(self, fn, *a, **kw):
+            return fn(*a, **kw)
+
+    def test_notify_fires_and_names_the_enzyme(self, monkeypatch):
+        monkeypatch.setattr(sc, "_get_setting",
+                            lambda k, d=None: "gdiv" if k == "active_grammar"
+                            else d)
+        monkeypatch.setattr(sc, "_all_grammars", lambda: {
+            "gdiv": {"id": "gdiv", "name": "Div",
+                     "forbidden_sites": {"BbsI": "GAAGAC"}}})
+        app = self._FakeApp()
+        sc._notify_grammar_scrub_divergence(app, {"BsaI": "GGTCTC"}, "GAAGAC")
+        assert app.notified, "no warning raised on a real divergence"
+        msg, sev = app.notified[0]
+        assert "BbsI" in msg and sev == "warning"
+
+    def test_notify_is_quiet_when_aligned(self, monkeypatch):
+        monkeypatch.setattr(sc, "_get_setting",
+                            lambda k, d=None: "gok" if k == "active_grammar"
+                            else d)
+        monkeypatch.setattr(sc, "_all_grammars", lambda: {
+            "gok": {"id": "gok", "forbidden_sites": {"BsaI": "GGTCTC"}}})
+        app = self._FakeApp()
+        sc._notify_grammar_scrub_divergence(app, {"BsaI": "GGTCTC"}, "ACGT")
+        assert app.notified == []
+
+    def test_an_advisory_never_breaks_optimize(self, monkeypatch):
+        """It runs after the DNA is already built — it must not raise."""
+        def _boom():
+            raise RuntimeError("grammars unavailable")
+        monkeypatch.setattr(sc, "_all_grammars", _boom)
+        app = self._FakeApp()
+        sc._notify_grammar_scrub_divergence(app, {"BsaI": "GGTCTC"}, "ACGT")
+        assert app.notified == []
+
+    @pytest.mark.parametrize("func", ["_optimize_to_dna_worker",
+                                      "_optimize_worker"])
+    def test_both_optimize_doors_call_the_check(self, func):
+        """AST drift guard (the [INV-246] pattern): a new codon-optimize
+        surface must not quietly reintroduce the gap."""
+        import ast
+        src = Path(sc.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        found = [n for n in ast.walk(tree)
+                 if isinstance(n, ast.FunctionDef) and n.name == func]
+        assert found, f"{func} not found — rename? update this guard"
+        for fn in found:
+            calls = {c.func.id for c in ast.walk(fn)
+                     if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
+            if "_codon_fix_sites" not in calls:
+                continue
+            assert "_notify_grammar_scrub_divergence" in calls, (
+                f"{func} scrubs sites but never checks the active grammar "
+                f"against the scrub list ([INV-248])")
+
+
+class TestDivergenceIsCaseInsensitive:
+    """`_gb_find_forbidden_hits` does a bare `seq.find()`. Every caller inside
+    the domesticator passes uppercase; the divergence helper takes a sequence
+    from OUTSIDE and cannot assume it."""
+
+    def test_lowercase_sequence_still_reports_positions(self):
+        g = {"id": "g", "name": "G", "forbidden_sites": {"BbsI": "GAAGAC"}}
+        seq = ("acgt" * 30) + "gaagac" + ("acgt" * 30)
+        d = sc._grammar_scrub_divergence(g, {"BsaI": "GGTCTC"}, seq)
+        miss = [m for m in d["missing"] if m["enzyme"] == "BbsI"][0]
+        assert miss["positions"] == [121], miss
+        assert "+121" in d["summary"]

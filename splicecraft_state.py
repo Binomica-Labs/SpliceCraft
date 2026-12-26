@@ -256,6 +256,8 @@ _MODEL_COLLECTIONS_FILE: Path = None  # type: ignore[assignment]  # BABS model p
 _PARTS_BIN_COLLECTIONS_FILE: Path = None  # type: ignore[assignment]
 _PARTS_BIN_FILE: Path = None  # type: ignore[assignment]
 _PLASMID_BLOB_DIR: Path = None  # type: ignore[assignment]
+# Append-only provenance ledger dir ([INV-250]); set beside the blob dir.
+_PROVENANCE_DIR: Path = None  # type: ignore[assignment]
 _PLUGINS_DIR: Path = None  # type: ignore[assignment]
 _PRIMER_COLLECTIONS_FILE: Path = None  # type: ignore[assignment]
 _PRIMERS_FILE: Path = None  # type: ignore[assignment]

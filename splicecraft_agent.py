@@ -28,7 +28,7 @@ ALL data-only endpoints live here; only the app-coupled handlers stay hub.
 prerequisites. Top layer among the siblings (imports the whole domain stack ≤L3);
 nothing imports it but the hub.
 
-**The split, as of 1.3.27: 215 here, 93 hub-side, 308 registered in total.**
+**The split, as of 1.3.29: 217 here, 93 hub-side, 310 registered in total.**
 Those three numbers were stale for several releases (the docstring said 109 / 26
 and CLAUDE.md said 202 / 82) and this is the first thing an agent reads about
 this file, so they are now pinned by
@@ -4729,6 +4729,159 @@ def _settings_validator_grammar_id(value):
     return value, None
 
 
+def _settings_validator_text(max_len: int = 400):
+    """Free text, bounded and control-character-free. `_sanitize_label` is
+    deliberately NOT used: these values are prompts / model tags / slugs where
+    the exact characters matter, so the validator REFUSES bad input rather
+    than silently rewriting it into something the user did not type."""
+    def _v(value):
+        if value is None:
+            return "", None
+        if not isinstance(value, str):
+            return None, "must be a string"
+        if len(value) > max_len:
+            return None, f"too long (max {max_len} chars)"
+        if any(ord(ch) < 32 and ch not in "\t\n" for ch in value):
+            return None, "must not contain control characters"
+        return value, None
+    return _v
+
+
+def _settings_validator_choice(*options: str):
+    """One of a fixed set. The options are echoed in the error, because an
+    agent that cannot see the vocabulary guesses, and a guess that lands on a
+    neighbouring word changes behaviour silently."""
+    allowed = tuple(options)
+
+    def _v(value):
+        if not isinstance(value, str):
+            return None, f"must be one of {', '.join(allowed)}"
+        got = value.strip().lower()
+        if got not in allowed:
+            return None, (f"{value!r} is not valid; must be one of "
+                          f"{', '.join(allowed)}")
+        return got, None
+    return _v
+
+
+def _settings_validator_float_range(lo: float, hi: float):
+    def _v(value):
+        # Reject bool before int: `float(True)` is 1.0, and [PIT] bool-vs-int
+        # separation applies here exactly as in `_settings_validator_int_range`.
+        if isinstance(value, bool):
+            return None, "must be a number (got bool)"
+        if not isinstance(value, (int, float)):
+            return None, "must be a number"
+        val = float(value)
+        if val != val or val in (float("inf"), float("-inf")):
+            return None, "must be a finite number"
+        if not (lo <= val <= hi):
+            return None, f"must be between {lo} and {hi}"
+        return val, None
+    return _v
+
+
+def _settings_validator_text_list(max_items: int = 500, max_len: int = 200):
+    def _v(value):
+        if value is None:
+            return [], None
+        if not isinstance(value, list):
+            return None, "must be a list of strings"
+        if len(value) > max_items:
+            return None, f"too many entries (max {max_items})"
+        out: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                return None, "must be a list of strings"
+            if len(item) > max_len:
+                return None, f"entry too long (max {max_len} chars)"
+            if any(ord(ch) < 32 for ch in item):
+                return None, "entries must not contain control characters"
+            out.append(item)
+        return out, None
+    return _v
+
+
+# ── Settings the agent may NOT write, and WHY ────────────────────────────────
+# `get-settings` reports these by key + reason so an agent can SEE the whole
+# surface without being handed the dangerous half of it. Visibility and
+# control are separated on purpose ([INV-249]):
+#
+#   credential         — a secret. Reported as `configured: true|false`
+#                        (presence only); the VALUE is never returned.
+#   egress             — arms a network capability. Withheld because the
+#                        protection is two-key: the human arms the gate, the
+#                        agent makes the call. An agent that can do both has
+#                        escalated itself — this is exactly the side door
+#                        [INV-240] closed, where a sandbox reproduction
+#                        re-armed these and pointed `searxng_base_url` at the
+#                        cloud-metadata address 169.254.169.254.
+#   target             — retargets a network host or a filesystem root the
+#                        app then executes or writes against.
+#   capability         — arms or steers an ACTOR that can act: a local
+#                        model's tool use, its write policy, the system
+#                        prompt that steers it, or an automatic connection
+#                        to physical hardware. Same two-key rule as `egress`
+#                        — an agent that can arm a second agent and then let
+#                        it write has escalated itself by proxy. These are
+#                        exactly `_MIGRATE_TRUST_SETTING_KEYS`, the set a
+#                        RECEIVED migrate archive is also not allowed to
+#                        decide, and the two registries are kept from
+#                        contradicting each other by
+#                        `test_audit_2026_12_17.py::TestTrustKeySetDoesNotDrift`.
+#   dedicated_endpoint — writable, just not through this door; the endpoint
+#                        that owns it does the referential checks.
+#   internal           — session bookkeeping, not a user preference.
+_AGENT_SETTINGS_WITHHELD: "dict[str, tuple[str, str]]" = {
+    "brave_search_api_key":       ("credential", "Brave Search API key"),
+    "patentsview_api_key":        ("credential", "PatentsView API key"),
+    "plasmidsaurus_client_id":    ("credential", "Plasmidsaurus client id"),
+    "plasmidsaurus_client_secret": ("credential",
+                                    "Plasmidsaurus client secret"),
+    "allow_online_lookups":       ("egress",
+                                   "arms NCBI/online record lookups"),
+    "allow_online_search":        ("egress", "arms online BLAST / web search"),
+    "hmm_db_allow_http":          ("egress",
+                                   "permits plain-HTTP HMM database fetch"),
+    "searxng_base_url":           ("egress",
+                                   "SSRF-shaped: the URL searches are sent to"),
+    "ot2_host":                   ("target",
+                                   "network address of the OT-2 robot"),
+    "babs_tools_enabled":         ("capability",
+                                   "arms the local model's in-process tool "
+                                   "use"),
+    "babs_autonomy":              ("capability",
+                                   "the local model's WRITE policy once "
+                                   "armed"),
+    "babs_system":                ("capability",
+                                   "the system prompt steering an actor that "
+                                   "can take actions"),
+    "ot2_autoconnect":            ("capability",
+                                   "auto-connects to physical lab hardware"),
+    "babs_home":                  ("target",
+                                   "filesystem root of the babs engine "
+                                   "checkout that SpliceCraft shells"),
+    "hmm_db_path":                ("target", "HMM database storage root"),
+    "active_codon_table":         ("dedicated_endpoint",
+                                   "set-active-codon-table"),
+    "active_parts_bin":           ("dedicated_endpoint",
+                                   "set-active-parts-bin"),
+    "active_primer_collection":   ("dedicated_endpoint",
+                                   "set-active-primer-collection"),
+    "active_project":             ("dedicated_endpoint",
+                                   "set-active-experiment-project"),
+    "hmm_db_active_id":           ("dedicated_endpoint",
+                                   "set-active-hmm-database"),
+    "crash_recovery_seen":        ("internal", "crash-recovery prompt state"),
+    "last_known_latest":          ("internal", "update-check cache"),
+    "last_seen_version":          ("internal", "update-check cache"),
+    "last_update_check_ts":       ("internal", "update-check cache"),
+    "linear_layout":              ("internal",
+                                   "obsolete: dropped from the allowlist "
+                                   "2026-05-08, flag is the only linear "
+                                   "layout"),
+}
+
 # Allowlist of user-facing toggle settings the agent may read / write.
 # Infrastructure caches (`last_known_latest`, `last_seen_version`,
 # `last_update_check_ts`, `hmm_db_path`) are deliberately excluded —
@@ -4776,21 +4929,132 @@ _AGENT_SETTINGS_ALLOWLIST: "dict[str, tuple]" = {
     "show_button_tooltips":  (_settings_validator_bool,                  True),
     # 0 means "use the layout default"; the cap mirrors the Settings spinner.
     "seq_panel_height":      (_settings_validator_int_range(0, 200),     0),
+    # ── BABS assistant configuration ([INV-249]) ─────────────────────────
+    # The whole BABS surface was agent-invisible: `babs-status` reads the
+    # ENGINE checkout, nothing read or wrote the tab's own configuration. An
+    # agent could therefore not see which model a Babs job would run on, nor
+    # set one — the exact failure [INV-246] spent a round on, where jobs ran
+    # on a silently different model than the user had configured. These are
+    # local preferences: a model tag, a prompt, a policy. `babs_home` is NOT
+    # here — it is a filesystem root the app shells, and stays withheld.
+    "babs_model":            (_settings_validator_text(200),             ""),
+    "babs_agent_model":      (_settings_validator_text(200),             ""),
+    "babs_model_collection": (_settings_validator_text(200),             ""),
+    "babs_learn_slug":       (_settings_validator_text(200),             ""),
+    "babs_recall":           (_settings_validator_bool,                True),
+    "babs_show_think":       (_settings_validator_bool,               False),
+    "babs_temp":             (_settings_validator_float_range(0.0, 2.0), 0.7),
+    "babs_agent_protocol":   (_settings_validator_choice(
+                                  "auto", "native", "json"),          "auto"),
+    # NOT here, and the omissions are the point: `babs_tools_enabled`,
+    # `babs_autonomy`, `babs_system` and `ot2_autoconnect` all sit in
+    # `_MIGRATE_TRUST_SETTING_KEYS` because they arm or steer an actor that
+    # acts — a local model's tools, its write policy, its system prompt, or a
+    # connection to physical hardware. The two-key rule that keeps the egress
+    # gates human-only applies to them unchanged, and the drift guard in
+    # `test_audit_2026_12_17.py` caught the first draft of this list getting
+    # it wrong. They are withheld with reason `capability`.
+    # ── OT-2 / labware ───────────────────────────────────────────────────
+    "active_labware_collection":  (_settings_validator_collection_name,  ""),
+    "active_protocol_collection": (_settings_validator_collection_name,  ""),
+    # Notebook spellcheck dictionary — user vocabulary, no reach beyond it.
+    "experiments_custom_dict": (_settings_validator_text_list(2000, 100), []),
 }
+
+
+@_agent_endpoint("ledger-verify")
+def _h_ledger_verify(app, payload):
+    """Recompute the provenance ledger's hash chain and report whether it is
+    intact. Body: none.
+
+    Returns ``{ok, chain_intact, n_entries, head, first_broken_seq, reason,
+    malformed_tail}``. `chain_intact` means every entry still hashes to its
+    recorded value and links to the one before it — i.e. nothing has been
+    edited or removed since it was written.
+
+    **It does not mean the timestamps are true.** Every `ts` in the ledger is
+    this machine's own clock, which this machine's owner can set. The chain
+    proves ORDER and INTEGRITY, never wall-clock time; establishing that would
+    need an anchor outside the machine, which the app deliberately does not
+    provide. Report this result as "the chain is intact over N entries" and
+    nothing stronger. See ``[INV-250]``."""
+    import splicecraft_ledger as _ledger
+    res = _ledger.verify_chain()
+    return {
+        "ok": True,
+        "chain_intact": res["ok"],
+        "n_entries": res["n_entries"],
+        "head": res["head"],
+        "first_broken_seq": res["first_broken_seq"],
+        "reason": res["reason"],
+        "malformed_tail": res["malformed_tail"],
+        "records": "order and integrity only; timestamps are this machine's "
+                   "own clock and are not externally anchored",
+    }
+
+
+@_agent_endpoint("ledger-tail")
+def _h_ledger_tail(app, payload):
+    """Return the most recent provenance entries, oldest first within the
+    window. Body: ``{limit}`` (default 50, max 1000).
+
+    Read-only by design. There is deliberately **no** endpoint that appends an
+    arbitrary entry: an actor able to author its own ledger entries can author
+    its own alibi, which would make the record worth less than none. Entries
+    are written by the paths that actually mutate data."""
+    import splicecraft_ledger as _ledger
+    limit = payload.get("limit", 50)
+    limit = _coerce_int(limit, name="limit") if limit is not None else 50
+    if isinstance(limit, str):
+        return ({"error": limit}, 400)
+    limit = max(0, min(int(limit), 1000))
+    entries = _ledger.read_entries(limit=limit)
+    return {"ok": True, "entries": entries, "n": len(entries),
+            "head": _ledger.head_hash()}
 
 
 @_agent_endpoint("get-settings")
 def _h_get_settings(app, payload):
-    """Return every allowlisted user-toggle setting with its current
-    value, default, and validator hint. Useful for an agent that
-    wants to inspect which toggles are exposed before writing."""
+    """Return every allowlisted user-toggle setting with its current value
+    and default, PLUS the keys that exist and are deliberately not writable
+    through this endpoint.
+
+    Visibility and control are separated on purpose ([INV-249]). Before this,
+    a withheld key was not merely read-only — it was INVISIBLE, so an agent
+    could not tell "this setting does not exist" from "this setting exists and
+    you may not have it", and could not report to a user why an online lookup
+    was refused. `withheld` closes that without handing over the dangerous
+    half: every entry carries a `reason` (`credential` / `egress` / `target` /
+    `dedicated_endpoint` / `internal`) and a short `detail`; a
+    `dedicated_endpoint` entry names the endpoint that owns the key.
+
+    **A credential's VALUE is never returned** — only `configured: true|false`,
+    so an agent can say "no Plasmidsaurus credentials are set" without being
+    able to read or exfiltrate one. `configured` is computed from presence and
+    non-emptiness alone."""
     out = {}
     for key, (_validator, default) in _AGENT_SETTINGS_ALLOWLIST.items():
         out[key] = {
             "value":   _get_setting(key, default),
             "default": default,
         }
-    return {"ok": True, "settings": out}
+    withheld: dict = {}
+    for key, (reason, detail) in _AGENT_SETTINGS_WITHHELD.items():
+        info: dict = {"reason": reason, "detail": detail}
+        if reason == "credential":
+            # Presence ONLY. Never the value, never its length (a length is a
+            # brute-force hint), never a prefix.
+            try:
+                raw = _get_setting(key, "")
+            except Exception:  # noqa: BLE001 - visibility must not raise
+                raw = ""
+            info["configured"] = bool(
+                raw if not isinstance(raw, str) else raw.strip())
+        if reason == "dedicated_endpoint":
+            info["endpoint"] = detail
+        withheld[key] = info
+    return {"ok": True, "settings": out, "withheld": withheld,
+            "writable": sorted(_AGENT_SETTINGS_ALLOWLIST)}
 
 
 @_agent_endpoint("set-setting", write=True)
@@ -4812,6 +5076,43 @@ def _h_set_setting(app, payload):
     if not isinstance(key, str) or not key:
         return ({"error": "missing or non-string 'key'"}, 400)
     if key not in _AGENT_SETTINGS_ALLOWLIST:
+        # A withheld key is refused by NAME and REASON, not as "unknown"
+        # ([INV-249]). "Unknown setting" sends a caller off to invent the key
+        # some other way — which is how `restore-backup` became a side door
+        # around this very gate ([INV-240]). Saying "this exists and you may
+        # not write it, because X" is both more honest and more useful: for a
+        # `dedicated_endpoint` key it names the endpoint that DOES work.
+        held = _AGENT_SETTINGS_WITHHELD.get(key)
+        if held is not None:
+            reason, detail = held
+            if reason == "dedicated_endpoint":
+                msg = (f"{key!r} is not writable here; use the "
+                       f"{detail!r} endpoint, which does the referential "
+                       f"checks this door cannot")
+            elif reason == "credential":
+                msg = (f"{key!r} is a credential and is never writable "
+                       f"through the agent API ({detail}) — set it in "
+                       f"Settings. `get-settings` reports whether one is "
+                       f"configured, never its value")
+            elif reason == "egress":
+                msg = (f"{key!r} arms a network capability ({detail}) and is "
+                       f"human-only by design: the agent must not be able to "
+                       f"both arm the gate and make the call. Ask the user to "
+                       f"enable it in Settings")
+            elif reason == "capability":
+                msg = (f"{key!r} arms or steers an actor that can act "
+                       f"({detail}) and is human-only by design: an agent "
+                       f"that can arm a second agent and then let it write "
+                       f"has escalated itself by proxy. Ask the user to set "
+                       f"it in Settings")
+            elif reason == "target":
+                msg = (f"{key!r} retargets where SpliceCraft connects or "
+                       f"writes ({detail}) and is human-only by design")
+            else:
+                msg = (f"{key!r} is internal session bookkeeping ({detail}), "
+                       f"not a user preference")
+            return ({"error": msg, "key": key, "reason": reason,
+                      "writable": sorted(_AGENT_SETTINGS_ALLOWLIST)}, 403)
         return ({"error": f"unknown setting {key!r}",
                   "available": list(_AGENT_SETTINGS_ALLOWLIST)}, 400)
     validator, _default = _AGENT_SETTINGS_ALLOWLIST[key]

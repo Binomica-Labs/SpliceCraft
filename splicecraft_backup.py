@@ -207,6 +207,13 @@ _USER_DATA_DIR_ATTRS: tuple = (
     "_PLUGINS_DIR",          # reserved for future plugin storage (empty for now)
     "_HMM_DATABASES_DIR",    # downloaded HMM databases (sweep #28) — Pfam-A etc.
     "_PLASMID_BLOB_DIR",     # content-addressed gb_text blobs (v1.0.23) — sequences
+    # The provenance ledger ([INV-250]). Listed as USER DATA on purpose:
+    # Master Delete promises a true clean slate, and a wipe that quietly
+    # keeps a file is worse than one that does not — people wipe for
+    # privacy. The authorization entry is written BEFORE the wipe and its
+    # chain head handed to the human, which is the only honest way to
+    # both erase and attest.
+    "_PROVENANCE_DIR",
 )
 
 

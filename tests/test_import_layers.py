@@ -53,6 +53,9 @@ _LAYER_RULES = [
     ("splicecraft_kozak_model", 0),  # generated PWM + quantiles, no imports (longest prefix wins)
     ("splicecraft_cassette", 3),    # eukaryotic expression-cassette assembler; imports biology L0 + dataaccess L1
     ("splicecraft_presets", 0),  # curated built-in feature presets: pure data, stdlib only
+    ("splicecraft_ledger", 1),      # append-only hash-chained provenance
+                                   # ledger [INV-250]; imports
+                                   # persistence/util/logging/state L0
     ("splicecraft_crispr", 1),      # CRISPR guide design: PAM scan + triage +
                                    # off-target + cloning oligos; imports biology/logging L0
     ("splicecraft_regulatory", 1),  # sigma-70 promoter + intrinsic terminator

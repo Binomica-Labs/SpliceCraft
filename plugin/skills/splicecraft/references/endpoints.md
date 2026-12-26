@@ -1,6 +1,6 @@
 # The endpoint surface, organised by job
 
-308 endpoints as of SpliceCraft 1.3.27. **`splicecraft-cli tools --json` is
+310 endpoints as of SpliceCraft 1.3.29. **`splicecraft-cli tools --json` is
 always authoritative** — this file helps you find the right name and warns you
 about the sharp edges; the endpoint's own `doc_full` is the contract.
 
