@@ -14,7 +14,7 @@
 
 ---
 
-## [Unreleased]
+## [1.3.29] — 2026-12-26
 
 ### New features
 

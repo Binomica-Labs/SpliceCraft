@@ -19,8 +19,22 @@ import splicecraft_ledger as led
 
 @pytest.fixture
 def ledger(tmp_path, monkeypatch):
-    """Point the ledger at an isolated dir and authorise writes there."""
+    """Point the ledger at an isolated dir and authorise writes there.
+
+    Also neuters the ONE target of `_perform_master_delete` that is not
+    already redirected by `_protect_user_data`: `_log_files()` resolves to the
+    live log file, and a test that really deletes it pulls the log out from
+    under every other test sharing this xdist worker. Found the hard way — it
+    surfaced as three unrelated tests failing in a release run and passing on
+    their own, which is the signature `[feedback_flake_may_be_a_real_race]`
+    says not to dismiss."""
+    import splicecraft_backup as sc_backup
     monkeypatch.setattr(sc._state, "_PROVENANCE_DIR", tmp_path / "provenance",
+                        raising=False)
+    monkeypatch.setattr(sc_backup, "_log_files", lambda: [], raising=False)
+    # Likewise global and nothing to do with provenance: the wipe stops the
+    # agent API server, which another test on this worker may be holding.
+    monkeypatch.setattr(sc, "_stop_agent_api", lambda *a, **kw: None,
                         raising=False)
     sc._authorize_writes_for_sandbox(tmp_path)
     return led
@@ -460,3 +474,18 @@ class TestHardening:
             ledger.append("test.b", meta={"bad": object()})
         assert ledger.head_hash() == before
         assert ledger.verify_chain()["ok"] is True
+
+
+def test_every_user_data_dir_is_sandboxed_by_the_fixture(tmp_path):
+    """Drift guard. `_protect_user_data` redirects each user-data DIRECTORY
+    away from the real data dir; a new entry in `_USER_DATA_DIR_ATTRS` that
+    nobody adds there points at the user's own files during the whole suite.
+    That is how `_PROVENANCE_DIR` shipped unsandboxed, and only an unrelated
+    accident kept tests from writing to the real ledger."""
+    import splicecraft_backup as sc_backup
+    for attr in sc_backup._USER_DATA_DIR_ATTRS:
+        value = getattr(sc._state, attr, None)
+        assert value is not None, f"{attr} unset"
+        assert str(tmp_path) in str(value), (
+            f"{attr} is {value!r}, not redirected into the test tmp dir — add "
+            f"it to `_protect_user_data` in tests/conftest.py")

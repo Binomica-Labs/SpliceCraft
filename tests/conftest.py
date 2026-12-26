@@ -179,6 +179,11 @@ def _protect_user_data(tmp_path, monkeypatch):
     # live here as immutable sha256-named blobs. Redirect so dehydrate /
     # rehydrate / GC never write to or quarantine the user's real blob dir.
     _patch("_PLASMID_BLOB_DIR", tmp_path / "plasmid_blobs")
+    # Append-only provenance ledger ([INV-250]). Redirect for the same reason
+    # as the blob store: the agent dispatcher appends an entry on every
+    # successful write, so without this a test driving a write endpoint would
+    # append to the user's REAL ledger — and Master Delete tests would wipe it.
+    _patch("_PROVENANCE_DIR", tmp_path / "provenance")
 
     # Pre-update snapshot directory (`splicecraft update` data-safety net):
     # tests that exercise the `update` subcommand all the way through to
