@@ -11,6 +11,7 @@ import re
 import pytest
 
 import splicecraft as sc
+from tests._pilot_helpers import wait_for_state
 import splicecraft_codon as _codon  # the optimizer core lives here (Phase D L2); its deps resolve in this namespace
 import splicecraft_search as _search  # NCBI taxonomy search lives here (Phase D L1)
 
@@ -1280,13 +1281,36 @@ class TestMutagenizeModalSources:
             feats = [{"type": "CDS", "label": "testA",
                       "start": 0, "end": len(cds), "strand": 1}]
             await app.push_screen(sc.MutagenizeModal(cds, feats, "TEST"))
-            await pilot.pause(0.3)
+            await wait_for_state(
+                pilot,
+                lambda: app.screen.query("#btn-mut-codon") and True,
+                what="mutagenize modal mounted")
             app.screen.query_one("#btn-mut-codon").action_press()
-            await pilot.pause(0.3)
-            assert type(app.screen).__name__ == "SpeciesPickerModal"
+            # Wait for the modal to have COMPOSED, not merely to be the
+            # active screen: `app.screen` is the picker the instant it is
+            # pushed, while its children arrive later. Asserting on the type
+            # alone reaches into a half-built modal, which is what the old
+            # `pause(0.3)` was really covering for.
+            await wait_for_state(
+                pilot,
+                lambda: type(app.screen).__name__ == "SpeciesPickerModal"
+                and bool(app.screen.query("#sp-list")),
+                what="species picker composed")
             # The built-in K12 row must be present
             lv = app.screen.query_one("#sp-list")
             assert lv is not None
+            from textual.widgets import Select
+            # Let the picker finish composing before teardown. Its Chart tab
+            # holds a `Select`, and textual 8.2.8's `Select._on_mount` reaches
+            # for a `SelectOverlay` its own `compose()` may not have mounted
+            # yet (_select.py:549, unguarded — while `_watch_expanded` twelve
+            # lines below wraps the identical query in try/except). On the
+            # 2-core CI runner `pause(0.3)` ran out mid-mount and that
+            # NoMatches surfaced at `run_test` exit as this test's failure.
+            await wait_for_state(
+                pilot,
+                lambda: all(w.children for w in app.screen.query(Select)),
+                what="every Select on the picker has composed its children")
             app.exit()
 
     async def test_protein_input_path(self):

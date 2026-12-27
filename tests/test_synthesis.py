@@ -21,6 +21,7 @@ from __future__ import annotations
 import pytest
 
 import splicecraft as sc
+from tests._pilot_helpers import wait_for_state
 
 
 _TERM = (160, 48)
@@ -5402,17 +5403,28 @@ class TestSynthesisToolbarNav:
             scr = app.screen
             ed = scr.query_one("#syn-editor", sc.SynthesisEditor)
             ed.insert_at_cursor("ATGCGT")       # dirty
-            await pilot.pause()
-            assert scr._dirty is True
+            # A fixed pump count is a bet on how fast the host is: this
+            # asserted `_dirty` one pause after the insert and failed on the
+            # mirror's 2-core runner, where the edit had not been processed
+            # yet. `wait_for_state` still FAILS on a real regression — it
+            # raises after its timeout — it just stops failing on timing.
+            await wait_for_state(pilot, lambda: scr._dirty is True,
+                                 what="editor marked dirty")
             scr.action_cancel()                 # close — NO modal
-            await pilot.pause(); await pilot.pause()
+            await wait_for_state(
+                pilot, lambda: not isinstance(app.screen, sc.SynthesisScreen),
+                what="synthesis screen closed")
             assert not isinstance(app.screen,
                                   sc.SynthesisUnsavedChangesModal)
-            assert not isinstance(app.screen, sc.SynthesisScreen)
             app.action_open_synthesis()         # reopen restores
-            await pilot.pause(); await pilot.pause()
-            assert app.screen.query_one(
-                "#syn-editor", sc.SynthesisEditor)._seq == "ATGCGT"
+            await wait_for_state(
+                pilot, lambda: isinstance(app.screen, sc.SynthesisScreen),
+                what="synthesis screen reopened")
+            await wait_for_state(
+                pilot,
+                lambda: app.screen.query_one(
+                    "#syn-editor", sc.SynthesisEditor)._seq == "ATGCGT",
+                what="reopened editor restored the sequence")
 
     async def test_reopen_while_stacked_resurfaces(self):
         from textual.screen import ModalScreen
@@ -5603,23 +5615,32 @@ class TestSynthesisUndoRedo:
             await pilot.pause(); await pilot.pause()
             scr = app.screen
             ed = scr.query_one("#syn-editor", sc.SynthesisEditor)
+            # Every step waits for ITS OWN result instead of assuming one
+            # pump is enough; on a 2-core runner the first undo had not been
+            # applied when the assertion ran ([INV-251] CI pass, 2026-12-27).
+            async def _seq_becomes(expected):
+                await wait_for_state(pilot, lambda: ed._seq == expected,
+                                     what=f"editor sequence == {expected!r}")
+
+            # The pause after each insert is LOAD-BEARING: it is when the
+            # undo snapshot is taken, not just when `_seq` updates. Waiting
+            # on `_seq` instead returns immediately (the insert is
+            # synchronous), no snapshot is recorded, and undo jumps straight
+            # past "ATG" to "". Keep the pump; only the post-action
+            # assertions below become waits.
             ed.insert_at_cursor("ATG")
             await pilot.pause()
             ed.insert_at_cursor("CCC")
             await pilot.pause()
-            assert ed._seq == "ATGCCC"
+            await _seq_becomes("ATGCCC")
             scr.action_undo()
-            await pilot.pause()
-            assert ed._seq == "ATG"
+            await _seq_becomes("ATG")
             scr.action_undo()
-            await pilot.pause()
-            assert ed._seq == ""
+            await _seq_becomes("")
             scr.action_redo()
-            await pilot.pause()
-            assert ed._seq == "ATG"
+            await _seq_becomes("ATG")
             scr.action_redo()
-            await pilot.pause()
-            assert ed._seq == "ATGCCC"
+            await _seq_becomes("ATGCCC")
 
     async def test_new_edit_clears_redo(self):
         app = sc.PlasmidApp()
