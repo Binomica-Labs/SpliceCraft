@@ -16,6 +16,16 @@ on:
 jobs:
   build-and-publish:
     name: Build + publish
+    # ONLY the public release repo may publish. The private `sync` mirror
+    # (ATinyGreenCell/SpliceCraft) receives every master push and every
+    # release tag, so it ran this job on each one and failed at the OIDC
+    # exchange — a red badge for a workflow that must NEVER succeed there.
+    # Relying on PyPI to refuse the mirror is relying on a remote service for
+    # a local guarantee; refuse it here instead. This adds no new
+    # name-dependency: PyPI's trusted-publisher config is already pinned to
+    # this exact owner/repository (see the header), so a rename breaks
+    # publishing at PyPI's end either way.
+    if: github.repository == 'Binomica-Labs/SpliceCraft'
     runs-on: ubuntu-latest
     environment: pypi
     permissions:

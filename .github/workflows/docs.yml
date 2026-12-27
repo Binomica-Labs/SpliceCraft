@@ -48,6 +48,13 @@ jobs:
   deploy:
     name: Deploy to Pages
     needs: build
+    # `build` deliberately runs EVERYWHERE — `mkdocs build --strict` is a
+    # real broken-link check and worth having on any clone. Only the public
+    # repo has Pages enabled, so deploying from the private `sync` mirror
+    # died with "Ensure GitHub Pages has been enabled" (404) on every master
+    # push that touched docs/. Skipping the deploy keeps the mirror's Docs
+    # run green while still validating the site it would have published.
+    if: github.repository == 'Binomica-Labs/SpliceCraft'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

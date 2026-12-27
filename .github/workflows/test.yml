@@ -45,6 +45,16 @@ jobs:
         # lint runs.
         run: ruff check .
       - name: pyright
+        # pyright runs on Node, and V8 sizes its default heap from the
+        # machine: ~2 GB here. This tree needs ~2.8 GB, so WITHOUT this the
+        # step dies with "FATAL ERROR: ... JavaScript heap out of memory" and
+        # exit code 250 — a CHECKER CRASH that reads exactly like a lint
+        # failure in the job list. Measured 2026-12-27 on this runner: it
+        # OOMed at 1892 MB after 95 s; the same tree is clean at 4096 MB
+        # (peak RSS 2.79 GB). `release.py` has set this since 2026-12-20
+        # (sweep: `--max-old-space-size` in its pyright pre-flight) and the
+        # workflow never did, so the release gate and CI disagreed about
+        # whether the tree could even be checked. Keep the two numbers equal.
         # `[tool.pyright]` in pyproject.toml restricts the analysis to
         # splicecraft.py + splicecraft_biology.py + splicecraft_cli.py
         # (tests are excluded — see the comment in that block for why).
@@ -60,6 +70,7 @@ jobs:
         # IDE pyright a release later).
         env:
           PYRIGHT_PYTHON_FORCE_VERSION: latest
+          NODE_OPTIONS: --max-old-space-size=4096
         run: pyright
 
   dep-wheels:
