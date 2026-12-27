@@ -264,12 +264,28 @@ class TestRoutingGuardReadsHelpers:
     "delete-from-library")`, which reads `collection`, made three endpoints
     refuse the very `collection` they accept."""
 
-    @pytest.mark.parametrize("endpoint", ["delete-from-library",
-                                          "set-plasmid-status",
-                                          "rename-plasmid"])
-    def test_a_collection_the_endpoint_accepts_is_not_refused(self, endpoint):
+    # Each endpoint's OWN key for "which plasmid". `rename-plasmid` takes
+    # `{old|id, new}`, not `name` — which did not matter while `name` was
+    # just filler beside the `collection` this test is about, and does now
+    # that `name` is itself a routing key ([INV-251]). Keeping `name` here
+    # would have asserted that an endpoint must accept a selector it never
+    # reads, i.e. the exact silent-wrong the guard exists to refuse.
+    @pytest.mark.parametrize("endpoint,id_key", [("delete-from-library", "name"),
+                                                 ("set-plasmid-status", "name"),
+                                                 ("rename-plasmid", "old")])
+    def test_a_collection_the_endpoint_accepts_is_not_refused(self, endpoint,
+                                                              id_key):
         assert sc._agent_unread_routing_keys(
-            _handler(endpoint), {"name": "p", "collection": "Main"}) == []
+            _handler(endpoint), {id_key: "p", "collection": "Main"}) == []
+
+    def test_rename_plasmid_refuses_the_selector_it_does_not_read(self):
+        """The flip side, and why the parametrization above changed:
+        `rename-plasmid` looks its target up by `old` or `id`. A caller who
+        writes `name` has named nothing, and used to be told so only by the
+        downstream "missing old/id" — or not at all, had `id` been passed
+        too ([INV-251])."""
+        assert sc._agent_unread_routing_keys(
+            _handler("rename-plasmid"), {"name": "p", "new": "q"}) == ["name"]
 
     def test_a_key_nothing_reads_is_still_refused(self):
         assert sc._agent_unread_routing_keys(

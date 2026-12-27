@@ -738,3 +738,25 @@ def test_check_acceptor_vector_404s_an_unknown_entry():
 def test_check_acceptor_vector_is_in_the_entry_allow_set():
     import splicecraft_agent as _ag
     assert "check-acceptor-vector" in _ag._AGENT_ENTRY_PARAM_ENDPOINTS
+
+
+def test_the_documented_entry_list_is_the_live_set():
+    """Drift guard on `docs/agent-api.md`. The doc said "Ten read endpoints"
+    and listed ten while the frozenset held twelve — `check-acceptor-vector`
+    and `export-region` joined and the prose did not, so an agent reading the
+    docs could not discover two endpoints it was allowed to use. A stale list
+    is indistinguishable from a complete one, which is the same reasoning as
+    the `test_sweep27` scanner floor ([INV-251])."""
+    import pathlib
+    import re as _re
+
+    doc = (pathlib.Path(__file__).parent.parent
+           / "docs" / "agent-api.md").read_text(encoding="utf-8")
+    section = doc.split("## Reading a library entry without loading it", 1)[1]
+    fence = _re.search(r"```\n(.*?)```", section, _re.S)
+    assert fence, "the entry-endpoint fence is gone from agent-api.md"
+    documented = set(fence.group(1).split())
+    assert documented == set(sc._AGENT_ENTRY_PARAM_ENDPOINTS), (
+        "docs/agent-api.md and _AGENT_ENTRY_PARAM_ENDPOINTS disagree; "
+        f"doc-only={sorted(documented - set(sc._AGENT_ENTRY_PARAM_ENDPOINTS))} "
+        f"set-only={sorted(set(sc._AGENT_ENTRY_PARAM_ENDPOINTS) - documented)}")

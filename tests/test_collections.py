@@ -11,6 +11,7 @@ Covers:
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 import splicecraft as sc
@@ -1635,14 +1636,29 @@ class TestBulkImportRound2Hardening:
         assert entries == []
         assert any("outside the chosen folder" in r for _, r in failures)
 
-    def test_never_imports_from_spliceCraft_own_data_folder(self):
-        from pathlib import Path
-        data = Path(sc._state._DATA_DIR)
-        data.mkdir(parents=True, exist_ok=True)
+    def test_never_imports_from_spliceCraft_own_data_folder(self, tmp_path,
+                                                             monkeypatch):
+        # The scanned folder must be PRIVATE to this test. `_DATA_DIR` is
+        # pytest's own `tmp_path` (conftest `_protect_user_data`), so the
+        # earlier `_bulk_import_folder(data.parent, …)` walked
+        # `/tmp/pytest-of-<user>/pytest-N` — the basetemp EVERY test in the
+        # run shares. Under `-n auto` that recursively scanned thousands of
+        # other tests' temp directories while eight workers wrote into them,
+        # and it imported a `looks_like_a_plasmid.gb` another test had just
+        # written, failing the first assertion below. Reproduced
+        # deterministically 2026-12-27 with two tests in one session.
+        root = tmp_path / "scan_root"
+        data = root / "splicecraft"
+        data.mkdir(parents=True)
+        monkeypatch.setattr(sc._state, "_DATA_DIR", data)
+        assert sc._bulk_import_data_real() == os.path.realpath(data)
         (data / "looks_like_a_plasmid.gb").write_text(_MIN_GB)
-        entries, failures = sc._bulk_import_folder(data.parent, recursive=True)
+        entries, failures = sc._bulk_import_folder(root, recursive=True)
         assert not any("looks_like" in e.get("source", "") for e in entries)
         assert any("own data folder" in r for _, r in failures), failures
+        # Nothing from outside the private root can reach the result now.
+        assert all(str(root) in e.get("source", "") or "looks_like" not in
+                   e.get("source", "") for e in entries)
 
     def test_a_hostile_subfolder_name_is_scrubbed_in_failure_reasons(
             self, tmp_path):

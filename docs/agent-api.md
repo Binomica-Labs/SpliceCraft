@@ -1892,12 +1892,17 @@ also needlessly double the API's largest response. Don't blindly read
 
 ## Reading a library entry without loading it (`entry`)
 
-Ten read endpoints take an optional **`entry`** — a library entry's display
-name or id — meaning *answer about this entry, do not touch the canvas*:
+These read endpoints take an optional **`entry`** — a library entry's display
+name or id — meaning *answer about this entry, do not touch the canvas*.
+`tests/test_entry_reads.py` asserts this list is the live set, so it cannot
+drift the way it did between 2026-10-31 and 2026-12-27:
 
 ```
-get-sequence   plasmid-overview   features / list-features   get-feature
-find-feature   list-restriction-sites   find-orfs   simulate-gel   get-history
+check-acceptor-vector    export-region            features
+find-feature             find-orfs                find-sequence
+get-feature              get-history              get-sequence
+list-features            list-restriction-sites   plasmid-overview
+predict-transcript       simulate-gel
 ```
 
 ```bash
@@ -1943,6 +1948,14 @@ refusal:
   listing the ones that do). Read endpoints echo no `ignored` list, so a
   dropped `entry` would have answered about the canvas and read as an answer
   about the entry.
+- **So does any other spelling of "which molecule"** (`[INV-251]`, 2026-12-27).
+  `name`, `id`, `sequence` and `collection` on a read that does not implement
+  them are a `400` naming the key, for the same reason and not only on writes.
+  Until this landed the rule above was enforced for `entry` alone: a payload
+  naming a 2500 bp library entry via `name` got a `200` describing the 1000 bp
+  plasmid on the canvas. If you mean "answer about that molecule", pass
+  `entry`; if the endpoint does not take `entry`, it cannot answer about
+  anything but the canvas and will now say so instead of guessing.
 - Where an endpoint already has a selector of its own, passing both is a
   `422`, not a silent precedence: `simulate-gel` with `entry` **and** a
   non-empty `template_seq`, `get-history` with `entry` **and** `name`/`id`.

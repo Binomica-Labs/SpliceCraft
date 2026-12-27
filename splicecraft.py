@@ -118986,24 +118986,38 @@ def _agent_invoke(app, name: str, body, *, source: str = "http"):
             _readonly_refresh_caches()
         except Exception:
             _log.exception("read-only cache refresh failed")
-    if write:
-        # A routing/selection key the handler provably never reads would be
-        # silently ignored — `delete-part {"parts_bin": "Archive"}` deleted
-        # from the ACTIVE bin (audit 2026-09-22, AA5). Refuse before anything
-        # runs. Endpoints whose reads can't be established are not checked
-        # here (see `_agent_payload_keys`).
-        unread = _agent_unread_routing_keys(fn, body)
-        if unread:
-            keys = ", ".join(repr(k) for k in unread)
-            _log_event("agent.routing_key_refused", endpoint=name,
-                       keys=unread, source=source)
-            return ({"error":
-                     f"endpoint {name!r} does not accept {keys} — "
-                     f"{'it' if len(unread) == 1 else 'they'} would change "
-                     f"WHERE or HOW the operation applies, but this endpoint "
-                     f"would ignore {'it' if len(unread) == 1 else 'them'} and "
-                     f"act on its default target. Nothing was changed.",
-                     "unsupported": unread}, 400)
+    # A routing/selection key the handler provably never reads would be
+    # silently ignored — `delete-part {"parts_bin": "Archive"}` deleted
+    # from the ACTIVE bin (audit 2026-09-22, AA5). Refuse before anything
+    # runs. Endpoints whose reads can't be established are not checked
+    # here (see `_agent_payload_keys`).
+    #
+    # This ran on WRITES ONLY until 2026-12-27, which left the reads doing
+    # exactly what the `entry` guard above says reads must not do: a read
+    # echoes no `ignored` list, so a dropped selector is indistinguishable
+    # from an answer about the molecule the caller named. The reasoning was
+    # written out for ONE key and applied to one branch ([INV-251]) — the
+    # same "stated correctly, applied to a fraction of its scope" shape as
+    # the [INV-240] egress gate. Measured before the fix: `collection` was
+    # ALREADY in `_AGENT_DANGEROUS_PARAMS`, so the same key on the same
+    # payload was a 400 on a write and silence on a read.
+    unread = _agent_unread_routing_keys(fn, body)
+    if unread:
+        keys = ", ".join(repr(k) for k in unread)
+        _log_event("agent.routing_key_refused", endpoint=name,
+                   keys=unread, source=source)
+        it = "it" if len(unread) == 1 else "them"
+        return ({"error":
+                 f"endpoint {name!r} does not accept {keys} — "
+                 f"{'it' if len(unread) == 1 else 'they'} would change "
+                 f"WHERE or HOW the operation applies, but this endpoint "
+                 f"would ignore {it} and "
+                 + ("act on its default target. Nothing was changed."
+                    if write else
+                    "answer about the loaded record instead, which would "
+                    "read as an answer about what you named. No answer was "
+                    "computed."),
+                 "unsupported": unread}, 400)
     heavy = name in _AGENT_HEAVY_ENDPOINTS
     if heavy and not _AGENT_HEAVY_SEMAPHORE.acquire(blocking=False):
         _log_event("agent.heavy.busy", endpoint=name, source=source)

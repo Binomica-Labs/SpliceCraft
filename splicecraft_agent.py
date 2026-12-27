@@ -473,6 +473,13 @@ _AGENT_ENTRY_PARAM_ENDPOINTS = frozenset({
     # calls the handlers directly instead of through `_agent_invoke`, which
     # is the only layer that reads this set.
     "export-region",
+    # Added 2026-12-27 ([INV-251]). Both answered about the CANVAS whatever
+    # molecule the body named, and both are exactly what a read-only screen
+    # over a collection wants: "does this construct carry the motif", "what
+    # does this construct's message look like". `load-entry` is a WRITE, so
+    # before this the only route to either answer was one a `--read-only`
+    # attachment is refused.
+    "find-sequence", "predict-transcript",
 })
 
 
@@ -765,6 +772,17 @@ _AGENT_DANGEROUS_PARAMS = frozenset({
     # `golden-gate-assemble`, which saved, `ok: true`, the very design
     # `simulate-golden-gate` had refused as ambiguous ([INV-247]).
     "part_circular",
+    # `name` / `id` / `sequence` name WHICH MOLECULE the call is about, and
+    # they are the three spellings a caller reaches for before `entry`
+    # ([INV-251]). Measured 2026-12-27 on a live server: `find-sequence`,
+    # `predict-transcript`, `span-contains` and `multi-align` each took a
+    # payload naming a 2500 bp library entry and answered about the 1000 bp
+    # canvas, HTTP 200, no `ignored` echo. An endpoint that DOES read the key
+    # is unaffected — `_agent_unread_routing_keys` only fires on a key the
+    # handler provably never reads, and that analysis was checked for false
+    # negatives across all 310 endpoints before these were added (none: the
+    # near-misses all read `.get("name")` off a DATA dict, not the payload).
+    "name", "id", "sequence",
 })
 
 
@@ -9562,8 +9580,17 @@ def _h_find_sequence(app, payload):
     Matches are non-overlapping (``re.finditer``). Returns ``hits:
     [{start, end, strand, match, wraps}]`` — 0-based half-open ``[start, end)``
     in FORWARD coordinates; ``end <= start`` with ``wraps: true`` when the hit
-    crosses the origin. Read-only — does not change the record."""
-    rec = getattr(app, "_current_record", None)
+    crosses the origin. Read-only — does not change the record.
+
+    Pass ``entry`` (a library entry's name or id, optionally qualified by
+    ``collection``) to search THAT entry instead of the canvas, without
+    loading it — the `[INV-230]` parameter. Screening a collection for a
+    motif otherwise had to `load-entry` each one, which is a write and is
+    refused outright under `--read-only`; and a caller who named the molecule
+    any other way used to get the canvas back with a 200 ([INV-251])."""
+    rec, basis, err = _agent_target_record(app, payload)
+    if err is not None:
+        return err
     if rec is None:
         return ({"error": "no plasmid loaded"}, 422)
     raw = payload.get("query")
@@ -9575,7 +9602,8 @@ def _h_find_sequence(app, payload):
     seq = str(getattr(rec, "seq", "") or "").upper()
     n = len(seq)
     if n == 0 or len(q) > n:
-        return {"ok": True, "query": q, "n_hits": 0, "hits": []}
+        return _agent_stamp_basis(
+            {"ok": True, "query": q, "n_hits": 0, "hits": []}, basis)
     both = payload.get("both_strands", True)
     if not isinstance(both, bool):
         both = str(both).strip().lower() not in ("false", "0", "no", "off", "")
@@ -9611,8 +9639,9 @@ def _h_find_sequence(app, payload):
     if both and not full:
         _scan(_iupac_pattern(_rc(q)), -1)
     hits.sort(key=lambda h: (h["start"], -h["strand"]))
-    return {"ok": True, "query": q, "circular": circular,
-            "n_hits": len(hits), "hits": hits[:max_hits]}
+    return _agent_stamp_basis(
+        {"ok": True, "query": q, "circular": circular,
+         "n_hits": len(hits), "hits": hits[:max_hits]}, basis)
 
 
 @_agent_endpoint("export-migrate-archive", write=True)
@@ -11249,8 +11278,17 @@ def _h_predict_transcript(app, payload):
     pre-mRNA with the calibrated plant PWM, marking sites that coincide with
     an annotated boundary so only genuinely cryptic ones are reported. If the
     model is unavailable the scan reports `skipped` with a reason — never
-    an empty list that would read as clean."""
-    rec = getattr(app, "_current_record", None)
+    an empty list that would read as clean.
+
+    Pass ``entry`` (a library entry's name or id, optionally qualified by
+    ``collection``) to answer about THAT entry instead of the canvas, without
+    loading it — the `[INV-230]` parameter. Screening a shelf of constructs
+    for uORFs otherwise had to `load-entry` each one, which is a write and is
+    refused outright under `--read-only`; and a caller who named the molecule
+    any other way used to get the canvas back with a 200 ([INV-251])."""
+    rec, basis, err = _agent_target_record(app, payload)
+    if err is not None:
+        return err
     if rec is None:
         return ({"error": "no plasmid loaded"}, 422)
     for key in ("promoter", "cds", "terminator"):
@@ -11308,10 +11346,12 @@ def _h_predict_transcript(app, payload):
         # The unit couldn't be read — 422, with the reason. Never a partial
         # transcript: half a message answered confidently is the failure mode
         # this endpoint was written to remove.
-        return ({"error": result.get("error", "could not read a transcription "
-                                              "unit from this record"),
-                  "warnings": result.get("warnings", [])}, 422)
-    return result
+        return (_agent_stamp_basis(
+                    {"error": result.get("error",
+                                         "could not read a transcription "
+                                         "unit from this record"),
+                     "warnings": result.get("warnings", [])}, basis), 422)
+    return _agent_stamp_basis(result, basis)
 
 
 @_agent_endpoint("list-enzymes")
