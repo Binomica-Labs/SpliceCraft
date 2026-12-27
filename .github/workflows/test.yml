@@ -62,6 +62,45 @@ jobs:
           PYRIGHT_PYTHON_FORCE_VERSION: latest
         run: pyright
 
+  dep-wheels:
+    # Install-blocker gate: every REQUIRED dep must resolve to a WHEEL on
+    # every supported platform x Python. Lives here (not only in
+    # release.py's pre-flight) because Dependabot raises a dependency CAP
+    # and the pytest job CANNOT see the problem: the matrix is Linux-only,
+    # so a bump that drops another platform's wheels is green on Linux and
+    # the source-build lands on a user's machine at `pipx install` time.
+    #
+    # This has now happened three times on the SAME dep — biopython is
+    # capped <1.87 because 1.87 dropped its Intel-macOS x86_64 wheels, and
+    # PRs #21 (<1.88), #26 (<1.89) and #37 (<1.90) each proposed raising it
+    # past that cliff. Every one went green here while `check_dep_wheels.py`
+    # (release-time only) would have failed it, so the green tick was an
+    # invitation to ship a source build. Re-verified 2026-12-26: biopython
+    # 1.87/1.88/1.89 still publish ZERO macosx x86_64 wheels; 1.86 ships 7.
+    #
+    # Separate job, not a step on `test`, so it runs in parallel and a
+    # network hiccup against PyPI can be re-run on its own.
+    name: Dependency wheels (install-blocker gate)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install gate deps
+        # The script needs `packaging` + pip only; tomllib is stdlib on
+        # 3.11+. Deliberately NOT `pip install -e ".[dev]"` — installing the
+        # package would pull the very dependency set under test.
+        run: |
+          python -m pip install --upgrade pip
+          pip install packaging
+      - name: Check every required dep ships a wheel
+        # Exits 1 on an unexpected gap and prints the offending
+        # (dep, platform, python) cells. A deliberate source-build platform
+        # goes in ACCEPTED_GAPS in the script AND docs/PLATFORMS.md.
+        run: python scripts/check_dep_wheels.py
+
   test:
     # Single Python (3.12, the version `release.py` runs locally) +
     # `-n auto` for xdist parallelism on the 2-core GitHub runner.

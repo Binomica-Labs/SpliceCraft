@@ -53,12 +53,20 @@ dependencies = [
     # and reads the raw text — and 1.88's fix is in `Bio.Nexus`, unused
     # here. The suite passes against 1.88 too, so lifting the cap later is
     # a packaging decision, not a porting job.
-    # Re-checked 2026-11-27 (closing dependabot PR #6, which proposed
+    # Re-checked 2026-11-27 (closing dependabot PR #26, which proposed
     # `<1.89`): PyPI shows 1.87 → 0 and 1.88 → 0 macOS x86_64 wheels
     # against 1.86's 7, and no 1.89 exists. With `<1.89` applied,
     # `check_dep_wheels.py` fails 5 cells (macos-x86_64 × cp310–cp314),
     # so the cap stands. DON'T re-file this bump without re-running that
     # gate — it is the whole argument, in one command.
+    # Re-checked 2026-12-26 (closing dependabot PR #37, which proposed
+    # `<1.90`): 1.89 now exists and ships 8 arm64 + **0** macOS x86_64
+    # wheels, so the cliff is unchanged across 1.87/1.88/1.89 against
+    # 1.86's 7. `<1.90` applied fails the same 5 cells. This is the THIRD
+    # time this bump has been proposed (#21 `<1.88`, #26 `<1.89`,
+    # #37 `<1.90`) and the first two were green in CI, because the gate
+    # ran only at release time — `test.yml` now runs it as the
+    # `dep-wheels` job so the next one fails where it is proposed.
     "biopython>=1.86,<1.87",
     # No edlib (removed 2026-09-30, [INV-212]). It ran in front of the
     # built-in aligner only where it had a wheel (Python <= 3.13), picked

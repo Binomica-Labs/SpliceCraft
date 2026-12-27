@@ -1,7 +1,21 @@
 # Dependabot watches our two dependency surfaces and opens PRs when a
 # newer version of a tracked dep lands upstream. CI (test.yml) auto-
-# runs against each PR, so a passing green tick = the bump didn't
-# break us and can be merged with one click.
+# runs against each PR.
+#
+# A green tick is NOT by itself a merge signal when the PR raises a
+# dependency CAP. The pytest matrix is Linux-only, so a bump that drops
+# another platform's wheels passes everything here and the source-build
+# surfaces on a user's machine at `pipx install` time. That is why
+# test.yml now carries the `dep-wheels` job (`scripts/check_dep_wheels.py`,
+# previously release-time only): it is the job that fails such a PR, and
+# it is the one to read before merging a cap change.
+#
+# Known recurring case: biopython is capped `<1.87` because 1.87 dropped
+# its Intel-macOS x86_64 wheels. PRs #21 (<1.88), #26 (<1.89) and #37
+# (<1.90) each proposed raising it; all three were closed, and all three
+# were green before `dep-wheels` existed. Raising that cap needs Intel-mac
+# wheels to have RETURNED upstream (re-verified absent 2026-12-26), or an
+# explicit decision to stop supporting Intel-mac wheel installs.
 #
 # Why two ecosystems:
 #   * `github-actions` — actions/checkout, actions/setup-python, and
