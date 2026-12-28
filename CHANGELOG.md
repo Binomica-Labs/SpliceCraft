@@ -14,6 +14,39 @@
 
 ---
 
+## [1.3.31] — 2026-12-28
+
+### Documentation
+
+- **New page explaining what the provenance ledger proves, and what an external
+  timestamp would add to it.** The ledger records every agent write to a hash
+  chain, and it has always said plainly that this proves *order and integrity*
+  rather than *time* — every timestamp on it comes from your own machine's
+  clock, which you can set to anything. What was missing was the next step:
+  what it would take for a timestamp to mean something to somebody else, and
+  what that would and would not buy you.
+
+  The new page covers it, and leads with the part most descriptions of this get
+  backwards. An external anchor proves a design existed **at or before** a given
+  moment, and never that it was created **at** that moment. So it can support
+  "this construct was in my records by the 14th" and can never support "I
+  designed this on the 14th and not before". It also means that how often you
+  anchor *is* your timestamp resolution — an anchor only covers what was already
+  in the chain when it was taken.
+
+  Both mechanisms are laid out with their real trade-offs: a timestamp authority
+  (immediate and small, but you are trusting that authority, and verifying years
+  later means you kept its certificate yourself) and the Bitcoin-backed option
+  (no single trusted party, but hours of delay and a two-stage process in which
+  a stamp reads as finished before it actually is). Also the free option that
+  works right now — the chain head is already yours to read, and writing it down
+  somewhere dated and off the machine is modest but genuine protection.
+
+  Nothing about the ledger itself changed in this release. Anchoring is still
+  not built; the page records what it would take and why it is on hold, so the
+  reasoning is written down instead of being re-argued later. You will find it
+  in the documentation under Data safety and backups.
+
 ## [1.3.30] — 2026-12-27
 
 ### Bug fixes

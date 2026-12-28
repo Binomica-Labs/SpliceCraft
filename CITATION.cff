@@ -30,8 +30,8 @@ identifiers:
     value: 10.5281/zenodo.21960400
     description: Concept DOI, always resolving to the newest archived release
 license: MIT
-version: 1.3.30
-date-released: '2026-12-27'
+version: 1.3.31
+date-released: '2026-12-28'
 abstract: >-
   SpliceCraft is a terminal-native plasmid workbench for molecular cloning. It
   renders circular and linear plasmid maps as Unicode braille graphics in any
