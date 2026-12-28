@@ -43,13 +43,13 @@ from io import StringIO as StringIO
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-__version__ = "1.3.29"
+__version__ = "1.3.30"
 
 # Release date of `__version__`, stamped by release.py alongside the version
 # bump (ISO `YYYY-MM-DD`). Used for the publication year in `--citation` /
 # CITATION.cff — the CURRENT year would be wrong for anyone citing an older
 # install, so the year travels with the build rather than the clock.
-_RELEASE_DATE = "2026-12-26"
+_RELEASE_DATE = "2026-12-27"
 
 # `_RUNTIME_PLATFORM` (the once-at-import platform string, INV-36) lives in
 # splicecraft_util (L0) so the hub + the backup sibling share one cached value;
@@ -114191,10 +114191,18 @@ def _h_update_feature(app, payload):
         return ({"error": "missing or invalid 'idx'"}, 400)
     # `name` is a synonym for `label` (see add-feature): ignoring it made a
     # rename report success while changing nothing.
-    label_key  = ("label" if "label" in payload
-                  else "name" if "name" in payload else None)
-    new_label  = (_sanitize_label(payload[label_key])
-                  if label_key is not None else None)
+    # Spelled out rather than read through a `label_key` variable: a payload
+    # subscript under a non-constant key is one the key-set walk cannot pin
+    # down, and an endpoint whose keys cannot be established is not guarded at
+    # ALL — so this write silently ignored every routing key sent to it, the
+    # `delete-part {"parts_bin": "Archive"}` shape that guard exists to stop
+    # ([INV-251], audited 2026-12-27).
+    if "label" in payload:
+        new_label = _sanitize_label(payload["label"])
+    elif "name" in payload:
+        new_label = _sanitize_label(payload["name"])
+    else:
+        new_label = None
     new_type   = (_sanitize_feat_type(payload["type"])
                   if "type" in payload else None)
     new_strand = payload.get("strand")

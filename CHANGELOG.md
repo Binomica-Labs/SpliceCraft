@@ -14,6 +14,79 @@
 
 ---
 
+## [1.3.30] — 2026-12-27
+
+### Bug fixes
+
+- **A read that was told which molecule to answer about could answer about a
+  different one.** If you asked a question about a plasmid in your library by
+  naming it — `{"name": "pMyConstruct"}` — and the endpoint did not actually
+  support being pointed at a library entry, it did not say so. It answered
+  about whatever was on the canvas instead, with a `200 OK` and nothing in the
+  reply to say the name had been dropped. A search for a restriction site came
+  back with the canvas plasmid's hits; a transcript prediction described the
+  canvas plasmid's gene. The answer looked authoritative and was about the
+  wrong DNA.
+
+  Every such request is now refused with a `400` that names the key it cannot
+  honour and explains that no answer was computed. The same already happened on
+  anything that *writes*; it should always have applied to reads too, because a
+  read gives you no "ignored fields" list to notice the problem from.
+
+  Alongside `name`, `id` and `sequence`, the refusal now covers `plasmid`,
+  `plasmid_name`, `molecule`, `construct`, `record`, `dna`, `entry_name`,
+  `entry_id`, `from_collection` and `to_collection` — the other ways of
+  spelling "this one, please". An endpoint that genuinely reads one of those
+  is unaffected: `digest` still takes a `sequence` to digest, and
+  `update-feature` still takes a `name` as the new label.
+
+- **Six more endpoints had the same fault and were missed by the first fix,
+  including two that write.** Digesting, checking a primer, checking a primer
+  pair and finding open reading frames all still answered about the canvas when
+  handed a molecule name; editing a feature and making an L0 part silently
+  ignored which collection or bin you named. Finding open reading frames was
+  the sharpest case: it *does* support being pointed at a library entry, so the
+  documented spelling worked and the near-miss quietly did not. All six are
+  fixed, and the protection is now proven to cover every endpoint that chooses
+  which molecule it acts on, rather than only the ones that happened to be
+  readable.
+
+### New features
+
+- **Two more reads can answer about a library entry without opening it.**
+  Searching for a sequence and predicting a transcript now take an `entry`
+  naming a plasmid in your library, like the reads that already did. Both are
+  what you want when looking over a collection — *does this construct carry the
+  motif*, *what does its message look like* — and until now the only way to ask
+  was to load the plasmid onto the canvas, which a read-only session attached
+  to a running SpliceCraft is not allowed to do.
+
+### Hardening
+
+- **A dependency update that would break installing on Intel Macs now fails
+  the checks instead of passing them.** The same proposed version bump had
+  arrived and looked fine three times, because the check that would have caught
+  it only ran at release time, and the test matrix is Linux-only. It now runs on
+  every pull request.
+
+- Our own checks can run again on a machine with less memory, and the two
+  publishing jobs no longer run — and fail — on a repository that must never
+  publish.
+
+- Three interface tests no longer assume how fast the machine running them is.
+
+### Compatibility
+
+- Requests that were previously accepted can now be refused with a `400`. This
+  is deliberate and is the bug fix above: those requests were being answered
+  about a molecule other than the one named. If a script of yours relied on
+  passing a name to an endpoint that ignored it, it was not getting the answer
+  it appeared to be getting. Pass `entry` where the endpoint supports it; where
+  it does not, the endpoint can only speak about the loaded plasmid and now
+  says so.
+
+---
+
 ## [1.3.29] — 2026-12-26
 
 ### New features

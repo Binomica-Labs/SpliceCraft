@@ -537,11 +537,13 @@ its value.
 every write returns 409 naming the process holding the lock, and nothing on
 disk changes (`status` reports `read_only` and that PID, so a UI can grey out
 its writing half with the reason attached instead of discovering it on a
-click). Ten reads — `get-sequence`, `plasmid-overview`, `features`,
-`get-feature`, `find-feature`, `list-restriction-sites`, `find-orfs`,
-`simulate-gel`, `get-history` — take an optional `entry` naming a library
-entry, so a read-only session can open what it is browsing without loading it
-onto a canvas the GUI owns. `--workbench-dir ./ui` *also* serves a browser UI
+click). Reads such as `get-sequence`, `plasmid-overview`, `find-sequence` and
+`predict-transcript` take an optional `entry` naming a library entry, so a
+read-only session can answer about what it is browsing without loading it onto
+a canvas the GUI owns (`docs/agent-api.md` lists every one of them — a count
+here only goes stale). A read handed some *other* spelling of which molecule —
+`name`, `id`, `sequence`, `plasmid`, `collection` — refuses with a `400`
+naming the key rather than quietly answering about the canvas instead. `--workbench-dir ./ui` *also* serves a browser UI
 from the API's own origin, so a front-end needs neither CORS nor a
 hand-copied token — it arrives as `window.SPLICECRAFT = {token, version,
 data_dir}`, and the bundle may serve molecular coordinates (`.pdb`, `.cif`,

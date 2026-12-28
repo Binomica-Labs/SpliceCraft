@@ -783,6 +783,22 @@ _AGENT_DANGEROUS_PARAMS = frozenset({
     # negatives across all 310 endpoints before these were added (none: the
     # near-misses all read `.get("name")` off a DATA dict, not the payload).
     "name", "id", "sequence",
+    # The other spellings of "which molecule" and "which collection". Added
+    # 2026-12-27 after the audit that followed [INV-251]: `name`/`id`/
+    # `sequence` were the three a caller reaches for FIRST, not the only
+    # three. Measured against all 310 endpoints the same day — each of these
+    # is read from the payload by ZERO endpoint whose key set can be
+    # established, so the guard can only ever fire where the key is provably
+    # ignored. `from_collection`/`to_collection` are the same routing shape
+    # as `source_collection`, already here since the 2026-09-22 audit.
+    #
+    # DELIBERATELY NOT here, each a CURRENT param with a data meaning rather
+    # than a routing one: `template` (the PCR template, read by 7), `seq`
+    # (raw bases, 3), `label` (a feature's label, 6), `accession` (the NCBI
+    # record to fetch, 2), `target`. Refusing those would refuse data, not a
+    # mis-routing — and this set is a closed vocabulary, not a catch-all.
+    "plasmid", "plasmid_name", "molecule", "construct", "record", "dna",
+    "entry_name", "entry_id", "from_collection", "to_collection",
 })
 
 
@@ -803,7 +819,13 @@ _AGENT_DANGEROUS_PARAMS = frozenset({
 _PAYLOAD_INERT_CALLS = frozenset({"isinstance", "len", "bool", "id", "type"})
 # Helpers whose SECOND argument declares the keys a handler recognises.
 _PAYLOAD_DECLARING_CALLS = frozenset({
-    "_agent_ignored_keys", "_agent_reject_dangerous_unknowns"})
+    "_agent_ignored_keys", "_agent_reject_dangerous_unknowns",
+    # `_pair_first(payload, keys)` returns the first of `keys` the payload
+    # carries — it reads those keys and no others, which is this set's
+    # contract. Without it `check-primer-pair` answered UNKNOWN and so was
+    # not guarded at all: it took `{"name": "pFoo", ...}` and checked the
+    # primers against the CANVAS ([INV-251], audited 2026-12-27).
+    "_pair_first", "_pair_blank"})
 # Helpers called as ``f(payload, "key", …)`` that read exactly that one key.
 # Every OTHER helper called that way is analysed like any callee: taking the
 # constant for the key read `_agent_active_collection_only(payload,
@@ -887,6 +909,36 @@ def _payload_keys_of(fn, param: "int | str", depth: int,
                 loop_consts.setdefault(node.target.id, set()).update(vals)
                 const_bindings[node.target.id] = (
                     const_bindings.get(node.target.id, 0) + 1)
+        # `for role, rec in (("forward", fwd), ("reverse", rev)):` — a TUPLE
+        # target over constant rows. `role` is as constant here as in a plain
+        # `for role in ("forward", "reverse")`, but counting only the plain
+        # form left it bound 3 times and declared constant once, so the whole
+        # name was discarded and `_PAIR_PRIMER_KEYS[role]` could not be read —
+        # which cost `check-primer-pair` its routing-key guard ([INV-251]).
+        # Per POSITION, and only when every row is constant there; a position
+        # that is not (`fwd`/`rec`) simply isn't recorded, so that name still
+        # fails the bindings == const_bindings test and stays unknown.
+        if (isinstance(node, (_ast.For, _ast.comprehension))
+                and isinstance(node.target, _ast.Tuple)
+                and isinstance(node.iter, (_ast.Tuple, _ast.List, _ast.Set))
+                and node.iter.elts):
+            tgts = [t for t in node.target.elts if isinstance(t, _ast.Name)]
+            rows = [r for r in node.iter.elts
+                    if isinstance(r, (_ast.Tuple, _ast.List))
+                    and len(r.elts) == len(tgts)]
+            if (tgts and len(tgts) == len(node.target.elts)
+                    and len(rows) == len(node.iter.elts)):
+                for pos, tgt in enumerate(tgts):
+                    vals: "list[str]" = []
+                    for row in rows:
+                        cell = row.elts[pos]
+                        if (isinstance(cell, _ast.Constant)
+                                and isinstance(cell.value, str)):
+                            vals.append(cell.value)
+                    if len(vals) == len(rows):
+                        loop_consts.setdefault(tgt.id, set()).update(vals)
+                        const_bindings[tgt.id] = (
+                            const_bindings.get(tgt.id, 0) + 1)
     loop_consts = {k: v for k, v in loop_consts.items()
                    if bindings.get(k) == const_bindings.get(k)}
 
@@ -915,9 +967,10 @@ def _payload_keys_of(fn, param: "int | str", depth: int,
             return {_PAYLOAD_KEY_PATTERN + "".join(parts)}
         return None
 
-    def _declared(node) -> "set | None":
-        """Constant strings in a set / list / tuple literal, or in a
-        module-level container a Name resolves to."""
+    def _declared(node, _seen: "frozenset[str]" = frozenset()) -> "set | None":
+        """Constant strings in a set / list / tuple literal, in a module-level
+        container a Name resolves to, in a constant table lookup, or in a
+        local bound exactly once to one of those."""
         if isinstance(node, (_ast.Set, _ast.List, _ast.Tuple)):
             vals = [_const_str(e) for e in node.elts]
             return None if any(v is None for v in vals) else set(vals)
@@ -928,11 +981,43 @@ def _payload_keys_of(fn, param: "int | str", depth: int,
                     else None)
         if (isinstance(node, _ast.BinOp)
                 and isinstance(node.op, (_ast.BitOr, _ast.Add))):
-            a, b = _declared(node.left), _declared(node.right)
+            a, b = _declared(node.left, _seen), _declared(node.right, _seen)
             return None if a is None or b is None else (a | b)
         if (isinstance(node, _ast.Call) and isinstance(node.func, _ast.Name)
                 and node.func.id in ("set", "frozenset") and len(node.args) == 1):
-            return _declared(node.args[0])
+            return _declared(node.args[0], _seen)
+        # `TABLE[role]` — a module-level dict of string containers indexed by
+        # a constant, or by a loop variable over constants. Returns the UNION
+        # of every value the index can select, which is the SAFE direction: a
+        # WIDER accepted-key set can only under-refuse, never refuse a key the
+        # handler does read. Anything non-constant anywhere → unknown.
+        if (isinstance(node, _ast.Subscript)
+                and isinstance(node.value, _ast.Name)
+                and isinstance(glb.get(node.value.id), dict)):
+            table = glb[node.value.id]
+            sel = _key_reads(node.slice)
+            if sel is None or any(s.startswith(_PAYLOAD_KEY_PATTERN)
+                                  for s in sel):
+                return None
+            out: set = set()
+            for s in sel:
+                vals = table.get(s)
+                if (not isinstance(vals, (set, frozenset, list, tuple))
+                        or not all(isinstance(v, str) for v in vals)):
+                    return None
+                out |= set(vals)
+            return out
+        # A local bound EXACTLY ONCE, to something resolvable. One Store means
+        # the name cannot be something else by the time it is read; `_seen`
+        # stops `x = x` from recursing.
+        if (isinstance(node, _ast.Name) and node.id not in _seen
+                and bindings.get(node.id) == 1):
+            for n2 in _ast.walk(fdef):
+                if (isinstance(n2, _ast.Assign) and len(n2.targets) == 1
+                        and isinstance(n2.targets[0], _ast.Name)
+                        and n2.targets[0].id == node.id):
+                    return _declared(n2.value, _seen | {node.id})
+            return None
         return None
 
     for node in _ast.walk(fdef):
@@ -957,9 +1042,17 @@ def _payload_keys_of(fn, param: "int | str", depth: int,
             continue
         if (isinstance(up, _ast.Compare) and len(up.ops) == 1
                 and isinstance(up.ops[0], (_ast.In, _ast.NotIn))
-                and up.comparators[0] is node
-                and _const_str(up.left) is not None):
-            keys.add(_const_str(up.left))
+                and up.comparators[0] is node):
+            # `"key" in payload`, and the loop form
+            # `for k in ("a", "b"): if k in payload` — as constant as the
+            # literal, and reading only the literal left `find-orfs`
+            # unanalysable and so unguarded, though it is one of the `entry`
+            # reads: `find-orfs {"name": "pFoo"}` answered about the CANVAS
+            # ([INV-251], audited 2026-12-27).
+            ks = _key_reads(up.left)
+            if ks is None:
+                return None
+            keys |= ks
             continue
         if isinstance(up, _ast.Call) and node in up.args:
             fname = (up.func.id if isinstance(up.func, _ast.Name) else None)
@@ -6969,6 +7062,10 @@ def _h_check_primer(app, payload):
                 "note_u": "deoxyuridine (U) read as T for binding and Tm"}
                if had_u else {})
     loaded_default = False
+    # Topology to assume when the caller declares none — see `digest`: set
+    # here rather than by rebinding `payload`, which blinds the central
+    # routing-key guard to the whole endpoint ([INV-251]).
+    circular_default = True
     if template_raw is None or not template_raw.strip():
         rec = getattr(app, "_current_record", None)
         loaded = str(getattr(rec, "seq", "") or "") if rec is not None else ""
@@ -6989,7 +7086,7 @@ def _h_check_primer(app, payload):
         template_raw = loaded
         loaded_default = True
         if payload.get("circular") is None:
-            payload = {**payload, "circular": _record_is_circular(rec)}
+            circular_default = _record_is_circular(rec)
     if loaded_default:              # our own record: read it as always
         template = "".join(ch for ch in template_raw.upper() if ch in _iupac)
     else:
@@ -7002,7 +7099,7 @@ def _h_check_primer(app, payload):
     if len(template) > _PAIRWISE_MAX_LEN:
         return ({"error":
                   f"'template' exceeds {_PAIRWISE_MAX_LEN:,} bp cap"}, 413)
-    circular = _payload_bool(payload, "circular", True)
+    circular = _payload_bool(payload, "circular", circular_default)
     min_identity = _coerce_float(payload.get("min_identity", 0.0),
                                  name="min_identity")
     if isinstance(min_identity, str):
@@ -7069,6 +7166,17 @@ def _pair_first(payload, keys):
         if v is not None and v != "":
             return k, v
     return keys[0], None
+
+
+def _pair_blank(payload, keys) -> bool:
+    """True when one of `keys` is present but EMPTY — the caller named the
+    field and left it blank, which is an error rather than a default.
+
+    A helper rather than an inline `any(payload.get(k) == "" for k in keys)`
+    because the inline form reads the payload under a key the key-set walk
+    cannot pin down, which cost this endpoint its routing-key guard entirely
+    ([INV-251]); as a declaring call it reads exactly `keys`."""
+    return any(payload.get(k) == "" for k in keys)
 
 
 @_agent_endpoint("check-primer-pair")
@@ -7149,7 +7257,7 @@ def _h_check_primer_pair(app, payload):
             return ({"error": f"'{key}' too long (max 1000 nt)"}, 413)
         bkeys = _PAIR_BINDING_KEYS[role]
         bkey, braw = _pair_first(payload, bkeys)
-        if braw is None and any(payload.get(k) == "" for k in bkeys):
+        if braw is None and _pair_blank(payload, bkeys):
             return ({"error": f"'{bkeys[0]}' must be a non-empty string"}, 400)
         if braw is None:
             binding = full
@@ -11646,13 +11754,22 @@ def _h_digest(app, payload):
     # — for a small local model that is hundreds of generated tokens (minutes
     # on a CPU) and a chance to garble every base of it.
     from_loaded = False
+    # The topology to assume when the caller declares none. A bare body
+    # sequence is read as a plasmid; the LOADED record brings its own.
+    # This used to be done by rebinding `payload` to `{**payload, ...}`,
+    # which cost the endpoint its central routing-key guard entirely:
+    # `_agent_payload_keys` cannot follow the parameter through a rebind, so
+    # it answered UNKNOWN, and an UNKNOWN endpoint is not checked at all —
+    # `digest {"name": "pFoo"}` digested the CANVAS, 200, no `ignored`
+    # ([INV-251], audited 2026-12-27).
+    circular_default = True
     if raw in (None, ""):
         rec = getattr(app, "_current_record", None)
         loaded = str(getattr(rec, "seq", "") or "") if rec is not None else ""
         if loaded:
             raw, from_loaded = loaded, True
             if payload.get("circular") is None:
-                payload = {**payload, "circular": _record_is_circular(rec)}
+                circular_default = _record_is_circular(rec)
     # `_sanitize_bases` enforces the cap (and IUPAC charset) itself — pass
     # the 5 Mb digest ceiling so it bounds the work (an HTTP caller is also
     # limited by the ~1 MiB JSON body cap upstream).
@@ -11681,7 +11798,7 @@ def _h_digest(app, payload):
         return ({"error": "too many enzymes (max 500)"}, 400)
     if not all(isinstance(e, str) and e for e in enzymes):
         return ({"error": "'enzymes' must contain only non-empty strings"}, 400)
-    circular = _payload_bool(payload, "circular", True)
+    circular = _payload_bool(payload, "circular", circular_default)
     include_seq = _payload_bool(payload, "include_fragment_seq", False)
     # Did the caller DECLARE a topology? Checked AFTER the loaded-record branch
     # above, which fills `circular` in from the record — so this is True only
@@ -11689,7 +11806,7 @@ def _h_digest(app, payload):
     # answer rests on an assumption nobody made. A loaded record always
     # declares (its own LOCUS, or the app-wide unannotated⇒circular rule the
     # map already draws), so digesting the canvas stays warning-free.
-    topology_assumed = payload.get("circular") is None
+    topology_assumed = payload.get("circular") is None and not from_loaded
 
     # Report names the catalog doesn't know (they contribute no cuts) so a
     # typo'd enzyme is visible instead of silently scanning nothing — the

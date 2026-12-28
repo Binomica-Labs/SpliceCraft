@@ -1956,6 +1956,19 @@ refusal:
   plasmid on the canvas. If you mean "answer about that molecule", pass
   `entry`; if the endpoint does not take `entry`, it cannot answer about
   anything but the canvas and will now say so instead of guessing.
+
+  The refused spellings are `name`, `id`, `sequence`, `plasmid`,
+  `plasmid_name`, `molecule`, `construct`, `record`, `dna`, `entry_name`,
+  `entry_id`, `collection`, `source_collection`, `from_collection` and
+  `to_collection` (`[INV-252]`, same day). Any of them is refused **only** by
+  an endpoint that provably never reads it — `digest` takes a `sequence` and
+  `update-feature` takes a `name` as its label, so neither is refused there.
+  An inert value (`null`, `""`, `[]`, `{}`, `false`) names nothing and always
+  passes, so a typed client may keep sending fields it is not using.
+
+  `template`, `seq`, `label`, `accession` and `target` are deliberately **not**
+  in that list: each is a current parameter with a data meaning rather than a
+  routing one, and refusing those would refuse data, not a mis-routing.
 - Where an endpoint already has a selector of its own, passing both is a
   `422`, not a silent precedence: `simulate-gel` with `entry` **and** a
   non-empty `template_seq`, `get-history` with `entry` **and** `name`/`id`.
