@@ -61,7 +61,9 @@ nav:
   - Features:
     - Overview: features.md
     - Keybindings + menus: keybindings.md
-  - Data safety + backups: data-safety.md
+  - Data safety + backups:
+    - Overview: data-safety.md
+    - Provenance + timestamp anchoring: provenance-anchoring.md
   - Agent + scripting:
     - Agent API: agent-api.md
     - CLI sidecar: cli.md

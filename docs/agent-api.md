@@ -1515,9 +1515,12 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   **It records order and integrity. It does not prove time.** Every `ts` is
   the host machine's own clock, which that machine's owner can set. Anchoring
   a timestamp to something outside the machine (RFC 3161, or committing the
-  head hash to a public ledger) is deliberately not built. Report a result as
-  "the chain is intact over N entries" and nothing stronger — a test holds a
-  deny-list of overclaiming words and checks the responses against it.
+  head hash to a public ledger) is deliberately not built — what it would and
+  would not add, and the one-directional guarantee it carries, is written up
+  in [Provenance: timestamps and external anchoring](provenance-anchoring.md).
+  Report a result as "the chain is intact over N entries" and nothing
+  stronger — a test holds a deny-list of overclaiming words and checks the
+  responses against it.
 
   A torn final line (a crash mid-append) is reported as `malformed_tail` with
   the chain still intact; a malformed line earlier is a broken chain.

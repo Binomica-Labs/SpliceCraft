@@ -128,6 +128,7 @@ The long-form rules and subsystem deep-dives live in split files. **Each entry h
 | `docs/architecture.md` | Single-file rationale, test pyramid, concurrency model, observability | high-level structural decisions |
 | `docs/PLATFORMS.md` | Supported OS / terminal matrix | cross-platform behaviour, terminal capability checks |
 | `docs/agent-api.md`, `docs/features.md` | User-facing reference docs | adding/renaming endpoints, user-visible features |
+| `docs/provenance-anchoring.md` | What the provenance hash chain proves (order + integrity) vs. what it structurally cannot (time); the deferred tier-3 external-anchoring decision — RFC 3161 vs OpenTimestamps, the at-or-before asymmetry, anchor cadence as the real resolution, and the recommendation | the ledger, timestamps, anchoring, any "indelible" / "certified" / "proven" claim about a record |
 
 **Rule:** before any non-trivial edit, run `grep -ni '<keyword>' docs/invariants.md docs/subsystems.md`. If a relevant `[PIT-NN]` / `[INV-NN]` / `[SUB-xxx]` exists, read it first. Dispatching a sub-agent? Quote the matching tag in the prompt so it knows where to look.
 
