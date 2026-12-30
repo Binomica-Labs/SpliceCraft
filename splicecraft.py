@@ -43,13 +43,13 @@ from io import StringIO as StringIO
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-__version__ = "1.3.31"
+__version__ = "1.3.32"
 
 # Release date of `__version__`, stamped by release.py alongside the version
 # bump (ISO `YYYY-MM-DD`). Used for the publication year in `--citation` /
 # CITATION.cff — the CURRENT year would be wrong for anyone citing an older
 # install, so the year travels with the build rather than the clock.
-_RELEASE_DATE = "2026-12-28"
+_RELEASE_DATE = "2026-12-29"
 
 # `_RUNTIME_PLATFORM` (the once-at-import platform string, INV-36) lives in
 # splicecraft_util (L0) so the hub + the backup sibling share one cached value;
@@ -67,6 +67,7 @@ import time as _time_mod
 # `_state._DATA_DIR` and every reader resolves it. Access `_state.X`.
 import splicecraft_state as _state  # noqa: E402
 _state._sc_version = __version__  # for splicecraft_record's GenBank COMMENT stamp
+_state._sc_released = _RELEASE_DATE  # for the agent `cite` endpoint
 
 
 def _resolve_state_or_hub(name: str):  # noqa: E402
@@ -7264,6 +7265,7 @@ from splicecraft_backup import (  # noqa: E402
     # pre-update snapshot create / list / validate / restore (+ retention)
     _resolve_pre_update_backup_dir as _resolve_pre_update_backup_dir,
     _enforce_pre_update_retention as _enforce_pre_update_retention,
+    _pre_update_retention_pool as _pre_update_retention_pool,
     _create_pre_update_snapshot as _create_pre_update_snapshot,
     _list_pre_update_snapshots as _list_pre_update_snapshots,
     _validate_snapshot_member as _validate_snapshot_member,
@@ -7408,6 +7410,7 @@ from splicecraft_codon import (  # noqa: E402
     _CODON_TSV_MAX_CHARS as _CODON_TSV_MAX_CHARS,
     _CODON_TSV_AA3 as _CODON_TSV_AA3,
     _parse_codon_tsv as _parse_codon_tsv,
+    _codon_table_missing_aas as _codon_table_missing_aas,
     _codon_name_parts as _codon_name_parts,
     _codon_search as _codon_search,
     _codon_build_aa_map as _codon_build_aa_map,
@@ -11701,6 +11704,16 @@ from splicecraft_seqanalysis import (  # noqa: E402
     _grammar_canonical_overhangs as _grammar_canonical_overhangs,
     _part_level_label as _part_level_label,
     _map_transcription as _map_transcription,
+)
+
+
+# The cassette assembler's record RENDERER — the hub needs it for the
+# `save-cassette` endpoint, which files an assembled cassette into the
+# library ([INV-254]). The assembler itself is reached through the agent
+# sibling's `_h_assemble_expression_cassette`, so that one payload is
+# parsed in exactly one place.
+from splicecraft_cassette import (  # noqa: E402
+    _cassette_to_record as _cassette_to_record,
 )
 
 
@@ -38669,6 +38682,24 @@ def _babs_tool_call_name(tc) -> str:
 # with no sign anything was missing: the endpoint catalogue it is told to call
 # first came back as 51 of 264 endpoints, alphabetically `add-…` to `delete-gel`.
 _BABS_TOOL_RESULT_MAX_CHARS = 6000
+# The ONE result that may be bigger, because its completeness is the contract
+# rather than a convenience: the unfiltered endpoint catalogue. At 324
+# endpoints and ~17.8 chars a name it serialises to 6,016 chars — 16 past the
+# general budget (2026-12-29, `[INV-256]`). The three alternatives were weighed
+# and rejected: trimming the `legend` / `next` prose buys ~150 chars, i.e. ONE
+# more batch of endpoints before the same failure with less room to move;
+# raising `_BABS_TOOL_RESULT_MAX_CHARS` loosens the ceiling for every OTHER
+# tool result, which is where structural shrinking is the right answer; and
+# prefix-grouping the names (`ot2-(run* status …)`) compresses well but makes
+# the model CONCATENATE an endpoint name it must then type exactly, which is
+# the one thing this listing exists to make reliable. So the exception is
+# named, scoped to this tool, and sized with headroom: 9,000 leaves room for
+# roughly 165 more endpoints. Every other result keeps the tight budget.
+_BABS_CATALOG_RESULT_MAX_CHARS = 9000
+# Per-tool overrides for the result budget; anything absent gets the general one.
+_BABS_TOOL_RESULT_BUDGETS: "dict[str, int]" = {
+    "splicecraft_list_endpoints": _BABS_CATALOG_RESULT_MAX_CHARS,
+}
 # Most endpoints a keyword search of the catalogue returns (with one-line docs).
 _BABS_CATALOG_MAX_MATCHES = 25
 _BABS_CATALOG_STOPWORDS = frozenset({
@@ -39392,6 +39423,7 @@ _BABS_DATA_EGRESS_ENDPOINTS = frozenset({
     "web-search", "wikipedia-search", "literature-search", "patent-search",
     "fpbase-search", "genbank-search", "uniprot-search", "taxon-search",
     "reference-lookup",                 # ship a model-written query string
+    "fetch-protein",                    # ships a model-written accession
 })
 _BABS_URL_RE = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
 _BABS_URL_TRAILING = ".,;:!?)]}>'\""
@@ -41181,7 +41213,10 @@ class BabsScreen(Screen):
                             unconfirmed.pop(ep, None)
                             writes_ok += 1
                     self.app.call_from_thread(self._mount_tool_bubble, tc, result)
-                    result_text = _babs_tool_result_text(result)
+                    result_text = _babs_tool_result_text(
+                        result,
+                        _BABS_TOOL_RESULT_BUDGETS.get(
+                            name, _BABS_TOOL_RESULT_MAX_CHARS))
                     if any(ep in _BABS_UNTRUSTED_ENDPOINTS for ep in endpoints):
                         result_text = _BABS_UNTRUSTED_NOTE + result_text
                     if protocol == "json":
@@ -95967,6 +96002,20 @@ class SpeciesPickerModal(_OneShotDismissScreen, ModalScreen):
             if status:
                 status.update(f"[red]Import failed — {exc}[/red]")
             return
+        # Same rule as the agent API's `tsv` source: a table that cannot
+        # encode some residue at all is refused here, because
+        # `_codon_optimize` raises only for a protein containing the missing
+        # one — so a stored partial table reads as fine until the first
+        # construct that needs it ([INV-257]).
+        gaps = _codon_table_missing_aas(raw)
+        if gaps:
+            if status:
+                status.update(
+                    f"[red]Import failed — no codon for {', '.join(gaps)}. "
+                    f"A table that cannot encode a residue fails on the "
+                    f"first protein needing it. Paste all 64 codons "
+                    f"(zero-count rows included).[/red]")
+            return
         name_hint = ""
         try:
             name_hint = self.query_one("#sp-import-name", Input).value.strip()
@@ -107525,6 +107574,7 @@ from splicecraft_agent import (  # noqa: E402  (deferred handlers + their valida
     _h_list_restriction_sites as _h_list_restriction_sites,
     _h_list_enzymes   as _h_list_enzymes,
     _h_predict_transcript as _h_predict_transcript,
+    _h_assemble_expression_cassette as _h_assemble_expression_cassette,
     _agent_transcript_feature_dicts as _agent_transcript_feature_dicts,
     _h_span_contains  as _h_span_contains,
     _agent_enzyme_dict as _agent_enzyme_dict,
@@ -111200,7 +111250,39 @@ def _h_fetch(app, payload):
         "length":     len(record.seq),
         "n_features": sum(1 for f in record.features if f.type != "source"),
         "saved":      False,
+        # An NCBI record the reader had to repair says so here too, not only
+        # in the log — same reason as `load-file` ([INV-254]).
+        **_agent_repair_fields(record),
     }
+
+
+def _agent_repair_fields(record) -> dict:
+    """``{repair_note, repairs}`` for a record the GenBank reader may have had
+    to repair — `[INV-254]`.
+
+    `[INV-219]` gave the reader a repair counter and turned the two repairs
+    that CHANGE WHAT YOU GET (a feature left out, a feature kept across the
+    origin of a molecule the file calls linear) into a warning toast. That
+    toast is wired into `_on_open_file_done` — the File > Open path, and
+    nowhere else. So a human opening a damaged file was told, and an agent
+    loading the same file through `load-file` or `fetch` was not: it received
+    a record that is not the file on disk, with no way to know.
+
+    `repair_note` is ALWAYS present and is ``null`` when the read was clean,
+    rather than the key being absent: a field that is sometimes missing is a
+    field a caller forgets to check, and "no note" must not be reachable by
+    the same path as "this endpoint does not tell you". `.dna`, EMBL and
+    FASTA go through Biopython's readers, which have no repair concept, so
+    they report ``null`` too.
+    """
+    # Imported under its own name on purpose: an alias hides the call from
+    # the parity scanner's name-based graph, which is why `repair_note` read
+    # as reachable-from-nowhere while the File > Open toast was calling it
+    # all along ([INV-253]'s second scanner limit).
+    from splicecraft_insdc import repair_note
+    counts = getattr(record, "_insdc_repairs", None) or {}
+    return {"repair_note": repair_note(record),
+            "repairs": {k: int(v) for k, v in counts.items() if v}}
 
 
 @_agent_endpoint("load-file", write=True)
@@ -111223,6 +111305,15 @@ def _h_load_file(app, payload):
     otherwise OOM the worker. Pass ``force: true`` to override the
     cap, mirroring the GUI's "load anyway" confirmation prompt for
     legitimate large files (chromosome-scale assemblies).
+
+    **Read ``repair_note``.** A GenBank file the reader had to repair — a
+    feature whose location could not be read and was left out, or one kept
+    across the origin of a molecule the file calls linear — returns a
+    sentence there and the counts in ``repairs``; the record you get is then
+    not the file on disk. It is ``null`` on a clean read, never absent, so
+    "no note" cannot be confused with "this endpoint does not say"
+    (`[INV-254]`). `.dna` / EMBL / FASTA use Biopython's readers, which have
+    no repair concept, and report ``null``.
     """
     path = _sanitize_path(payload.get("path"))
     if path is None:
@@ -111342,6 +111433,8 @@ def _h_load_file(app, payload):
         "length":     len(record.seq) if record.seq is not None else 0,
         "n_features": sum(1 for f in record.features if f.type != "source"),
         "size_bytes": path.stat().st_size,
+        # What the GUI's File > Open warns about, said to the agent too.
+        **_agent_repair_fields(record),
     }
 
 
@@ -112319,6 +112412,128 @@ def _h_save_amplicon(app, payload):
             "n_primer_binds": n_binds,
             "amplicon_index": idx, "n_amplicons": len(amps),
             "wraps": bool(amp.get("wraps"))}
+
+
+@_agent_endpoint("save-cassette", write=True)
+def _h_save_cassette(app, payload):
+    """Save an assembled expression cassette as a LINEAR library entry — the
+    write twin of `assemble-expression-cassette`, which until `[INV-254]`
+    returned an analysis a caller had no way to keep. Body: that endpoint's
+    payload plus ``{name, collection?, notes?, force?}``.
+
+    Runs `assemble-expression-cassette` with the SAME payload, so every
+    validation, scrub, cap and warning behaves identically and a preview call
+    shows exactly what this will save. **The caller does not supply the
+    assembled sequence** — a caller-built cassette is a caller-built verdict
+    about frame and motif hygiene, and this is the surface that files it
+    permanently (the rule `store-alignment` established, `[INV-222]`).
+
+    Every layout element is filed as a properly TYPED INSDC feature
+    (`promoter`, `5'UTR`, `intron`, `sig_peptide`, `CDS`, `terminator`) plus
+    one `CDS` spanning the whole ORF, so a viewer translates the real protein
+    rather than three disjoint fragments. ``notes`` maps an element kind to
+    free text stapled on as a ``/note`` — the channel for construct-level
+    caveats that must otherwise get lost in handoff.
+
+    **Refuses a frameshifted ORF with 422 unless ``force: true``.** The
+    assembler's whole job is to answer frame, and a construct it has just
+    reported as out of frame is silent in a plasmid map and fatal in planta;
+    filing one without a word would be this API answering about something
+    other than what the caller asked for. The refusal names the element.
+    ``dry_run: true`` is a 400 here rather than a silent no-op: a caller that
+    sent it does not agree with itself about whether to save.
+
+    `name` is REQUIRED, and its LOCUS id is sanitised separately so the
+    display name stays verbatim in the library (`[INV-98]`).
+    Collision-renames within the target collection, so read ``saved_name``.
+
+    Returns ``{ok, saved_name, collection, length, n_features, frame_ok,
+    warnings, forced}``."""
+    name = _sanitize_label(payload.get("name"), max_len=200)
+    if not name:
+        return ({"error": "missing 'name' — a cassette filed into the "
+                          "library must be named"}, 400)
+    if payload.get("dry_run"):
+        return ({"error": "'dry_run' and saving are contradictory — call "
+                          "assemble-expression-cassette to preview, or drop "
+                          "'dry_run' to save"}, 400)
+    notes = payload.get("notes")
+    if notes is not None and not isinstance(notes, dict):
+        return ({"error": "'notes' must be an object mapping an element kind "
+                          "to a note string"}, 400)
+    force = bool(payload.get("force"))
+
+    built = _h_assemble_expression_cassette(app, payload)
+    # The assemble handler returns `(dict, status)` on refusal; pass its own
+    # validation error straight through rather than re-wording it.
+    if isinstance(built, tuple):
+        return built
+    sequence = built.get("sequence") or ""
+    if not sequence:
+        return ({"error": "the assembly produced no sequence",
+                  "warnings": built.get("warnings") or []}, 422)
+
+    broken = [f for f in (built.get("frame") or [])
+              if isinstance(f, dict) and not f.get("in_frame")]
+    if broken and not force:
+        return ({"error": "the coding ORF is out of frame at "
+                          + ", ".join(f"{f.get('element')} "
+                                      f"({f.get('name')})" for f in broken)
+                          + " — the protein is broken. Fix the part lengths, "
+                            "or pass 'force': true to file it anyway.",
+                  "frame": built.get("frame"),
+                  "warnings": built.get("warnings") or []}, 422)
+
+    coll_in = payload.get("collection")
+    if coll_in not in (None, "") and not isinstance(coll_in, str):
+        return ({"error": "'collection' must be a string"}, 400)
+    coll = (coll_in or "").strip() or (_get_active_collection_name()
+                                       or "Default")
+    if not any(isinstance(c, dict)
+               and str(c.get("name") or "").strip() == coll
+               for c in _iter_collections_readonly()):
+        return ({"error": f"no collection named {coll!r}",
+                  "collections": [str(c.get("name") or "")
+                                  for c in _iter_collections_readonly()]},
+                404)
+
+    # The LOCUS id cannot hold whitespace or odd characters, but the library
+    # display name CAN ("My Cassette v2"). Sanitise the id going IN rather
+    # than relying on the serialiser to fold it: `_record_to_gb_text` fixes
+    # `record.name` but leaves `record.id`, which would emit a spaced
+    # ACCESSION that another tool can mangle (measured 2026-12-28).
+    locus_id = (re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_")
+                or "cassette")[:16]
+    try:
+        rec = _cassette_to_record(built, locus_id,
+                                  description=f"expression cassette {name}",
+                                  notes=notes, topology="linear")
+        gb_text = _record_to_gb_text(rec)
+    except (ValueError, TypeError, KeyError) as exc:
+        return ({"error": f"could not build the cassette entry: "
+                          f"{_scrub_path(str(exc))}"}, 400)
+
+    entry = {
+        "id":      locus_id,
+        "name":    name,
+        "size":    len(sequence),
+        "n_feats": len(rec.features),
+        "source":  "cassette:assembled",
+        "added":   _date.today().isoformat(),
+        "gb_text": gb_text,
+        "kind":    "cassette",
+    }
+    try:
+        final_name = _commit_library_entry_to_collection(entry, coll)
+    except (OSError, RuntimeError) as exc:
+        return ({"error": f"save failed for library: "
+                          f"{_scrub_path(str(exc))}"}, 500)
+    _log_event("cassette.saved", bp=len(sequence), name=final_name,
+               collection=coll, forced=bool(broken), via="agent")
+    return {"ok": True, "saved_name": final_name, "collection": coll,
+            "length": len(sequence), "n_features": len(rec.features),
+            "frame_ok": not broken, "forced": bool(broken),
+            "warnings": built.get("warnings") or []}
 
 
 # ── Protein collections (agent side door) ──────────────────────────────────

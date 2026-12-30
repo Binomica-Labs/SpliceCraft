@@ -2618,6 +2618,20 @@ class TestCodonChart:
         assert re.search(r"\[b green\][ACGU]{3}", out) is None   # none dominant
 
 
+def _complete_codon_tsv(head: str = "") -> str:
+    """`head` plus a row for every remaining codon, so the pasted table covers
+    all 20 residues. The Import tab refuses a table that cannot encode some
+    amino acid ([INV-257]) — a partial paste is no longer a valid fixture for
+    a test about what the tab does AFTER a successful import."""
+    seen = {ln.split()[0] for ln in head.splitlines()
+            if ln.strip() and not ln.startswith("#")}
+    rows = [head] if head else []
+    for codon, aa in sorted(sc._CODON_GENETIC_CODE.items()):
+        if codon not in seen:
+            rows.append(f"{codon}\t{aa}\t12\n")
+    return "".join(rows)
+
+
 class TestCodonManagerTabs:
     """The codon-table manager (`SpeciesPickerModal`) is a tabbed modal:
     Library / Chart / Fetch (Kazusa) / Build from genome / Import TSV. Library
@@ -2727,7 +2741,7 @@ class TestCodonManagerTabs:
             tabs = modal.query_one("#sp-tabs", TabbedContent)
             await _switch_tab(pilot, tabs, "sp-tab-import")
             modal.query_one("#sp-import-text", TextArea).text = (
-                "ATG\tM\t100\nGCT\tA\t40\n")
+                _complete_codon_tsv("ATG\tM\t100\nGCT\tA\t40\n"))
             modal.query_one("#btn-sp-import-go", Button).action_press()
             await _settle_tab(pilot, tabs, "sp-tab-library")
             assert added.get("entry", {}).get("name") == "Custom codon table"
@@ -2896,6 +2910,39 @@ class TestCodonManagerTabs:
             assert len(modal.query_one("#sp-list", DataTable).rows) >= 1
             app.exit()
 
+    async def test_import_tab_refuses_a_table_missing_a_residue(self,
+                                                                monkeypatch):
+        """[INV-257]. The tab took arbitrary text and stored whatever parsed,
+        so a paste with no ATG became a table that optimizes every protein
+        WITHOUT Met and fails on the first one with it — naming the amino
+        acid, not the table. Behavioural, not a source-string check: the
+        status line must say so and nothing may be added.
+        """
+        from textual.widgets import TabbedContent, TextArea, Static, Button
+        added = {}
+        monkeypatch.setattr(sc, "_codon_tables_add",
+                            lambda *a, **k: added.setdefault("hit", True))
+        partial = "".join(f"{c}\t{a}\t12\n"
+                          for c, a in sorted(sc._CODON_GENETIC_CODE.items())
+                          if c != "ATG")
+        app = sc.PlasmidApp()
+        async with app.run_test(size=(140, 50)) as pilot:
+            await pilot.pause()
+            await app.push_screen(sc.SpeciesPickerModal())
+            await pilot.pause(0.3)
+            modal = app.screen
+            tabs = modal.query_one("#sp-tabs", TabbedContent)
+            await _switch_tab(pilot, tabs, "sp-tab-import")
+            modal.query_one("#sp-import-text", TextArea).text = partial
+            modal.query_one("#btn-sp-import-go", Button).action_press()
+            await pilot.pause(0.2)
+            status = str(modal.query_one("#sp-import-status", Static).render())
+            assert "Import failed" in status and " M" in status, status
+            assert "hit" not in added, (
+                "nothing may be stored — the whole point is that the failure "
+                "must not be deferred to design time")
+            app.exit()
+
     async def test_add_clears_stale_filter_to_show_new_row(self, monkeypatch):
         """A leftover Library filter that hides the new table is cleared on
         add, so the row is always visible + selected (and the programmatic
@@ -2927,7 +2974,8 @@ class TestCodonManagerTabs:
             await pilot.pause(0.1)
             assert len(modal.query_one("#sp-list", DataTable).rows) == 0
             await _switch_tab(pilot, tabs, "sp-tab-import")
-            modal.query_one("#sp-import-text", TextArea).text = "ATG\tM\t9\n"
+            modal.query_one("#sp-import-text", TextArea).text = (
+                _complete_codon_tsv("ATG\tM\t9\n"))
             modal.query_one("#btn-sp-import-go", Button).action_press()
             await _settle_tab(pilot, tabs, "sp-tab-library")
             await pilot.pause(0.2)

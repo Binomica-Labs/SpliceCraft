@@ -267,6 +267,7 @@ _PROTOCOL_COLLECTIONS_FILE: Path = None  # type: ignore[assignment]  # OT-2 save
 _SETTINGS_FILE: Path = None  # type: ignore[assignment]
 _UI_SNAPSHOTS_DIR: Path = None  # type: ignore[assignment]
 _sc_version: str = ""  # set by the hub from __version__ (splicecraft_record stamp)
+_sc_released: str = ""  # set by the hub from _RELEASE_DATE (the `cite` endpoint)
 
 
 # ── Persistence-engine config (Phase B-main) ───────────────────────

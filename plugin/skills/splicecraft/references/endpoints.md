@@ -1,6 +1,6 @@
 # The endpoint surface, organised by job
 
-310 endpoints as of SpliceCraft 1.3.29. **`splicecraft-cli tools --json` is
+324 endpoints as of SpliceCraft 1.3.32. **`splicecraft-cli tools --json` is
 always authoritative** — this file helps you find the right name and warns you
 about the sharp edges; the endpoint's own `doc_full` is the contract.
 
@@ -53,7 +53,15 @@ twin takes the *same payload*.
 
 ## Getting DNA in and out
 
-`fetch` `genbank-search` `load-entry` `load-file` `new-plasmid` `save`
+`fetch` `genbank-search` `fetch-protein` `load-entry` `load-file` `new-plasmid` `save`
+
+**Read `repair_note` on `load-file` and `fetch`.** A GenBank file the reader
+had to repair — a feature whose location could not be read and was left out,
+or one kept across the origin of a molecule the file calls linear — returns a
+sentence there, and the record you got is then not the file on disk. It is
+`null` on a clean read and never absent. `repairs` carries the raw counts and
+includes harmless LAYOUT fixes too, so a non-empty `repairs` with a `null`
+`repair_note` means nothing was lost.
 `add-current-to-library` `bulk-import-folder` `bulk-export-collection`
 `export-genbank` `export-fasta` `export-embl` `export-gff`
 `export-commercialsaas` `export-map-image` `export-migrate-archive`
@@ -136,8 +144,18 @@ twin takes the *same payload*.
 `transfer-annotations` `annotate-from-presets` `apply-gff3`
 `list-feature-presets` `get-feature-preset` `import-feature-preset`
 `list-feature-library` `get-feature-library` `create-feature-library`
-`update-feature-library` `delete-feature-library`
+`update-feature-library` `delete-feature-library` `capture-features`
 
+- **`add-feature` / `add-features` annotate the LOADED RECORD and write
+  nothing to the feature library.** To get a plasmid's annotations INTO the
+  library (to re-annotate them onto other constructs) use
+  `capture-features`, which is the only way in besides
+  `import-feature-preset`. It takes `names` / `types` filters and captures
+  from the LOADED record (`load-entry` first to harvest one); each feature
+  stores its own 5'→3' DNA (reverse-strand features store the revcomp, a
+  spliced gene is assembled in traversal order), and re-capturing replaces
+  the entry with the same `(name, feature_type)`. A requested name that is
+  not on the molecule is a 404 and writes nothing.
 - `add-features` batches under one UI-thread lock and one stale-check. Prefer it.
 - `add-feature`'s `strand` is the **arrow type**: `1` forward, `-1` reverse, `0`
   arrowless, `2` double-stranded. A `CDS` must span whole codons or it's rejected.
@@ -249,7 +267,7 @@ Pipeline: `design-gb-part` `design-synthesis-fragment` `domesticate-part`
 `domesticate-parts` `make-l0-part-from-fragment` `assemble-into-entry-vector`
 `classify-part` `auto-detect-entry-vectors` `check-acceptor-vector`
 `scrub-plasmid` `lint-synthesis` `scan-repeats`
-`assemble-operon` `assemble-expression-cassette` `simulate-pcr` `pcr-program`
+`assemble-operon` `assemble-expression-cassette` `save-cassette` `simulate-pcr` `pcr-program`
 
 Entry vectors / grammars / parts bins: `list-entry-vectors` `get-entry-vector`
 `set-entry-vector` `clear-entry-vectors-for-grammar` `list-grammars`
@@ -413,7 +431,14 @@ shifts, every feature keeps its coordinates, and it's undoable.
   record use `predict-transcript`, which splices first.
 - Three tables ship (*E. coli* K12, *Nicotiana tabacum* 4097, *N. benthamiana*
   4100); `add-codon-table` fetches any other from Kazusa by taxid, builds from
-  an NCBI genome, or imports a local CDS FASTA offline. `list-codon-tables`
+  an NCBI genome, imports a local CDS FASTA offline, or takes a pasted usage
+  table with `{"source": "tsv", "text": "..."}` — use that for an exported
+  table rather than `raw`, which takes whole-number counts only and so makes
+  the scale decision yours. Either source is a `422` with `missing_aas` if the
+  table cannot encode some residue at all — optimization raises only for a
+  protein containing it, so a partial table reads as fine until the first
+  construct that needs it. Omitting zero-count rows is fine; omitting `ATG` is
+  not. `list-codon-tables`
   gives each table's `n_codons` — the benthamiana table is 100 CDS against
   tobacco's 1,534, which is what decides how far to trust it.
 - `analyse-cds` is the read half: CAI, GC3, `rare_pct`, `tandem_rare_runs`,
@@ -455,7 +480,7 @@ shifts, every feature keeps its coordinates, and it's undoable.
 `find-orfs` `map-transcription` `predict-transcript` `scan-promoters`
 `score-initiation-context` `initiation-model`
 `scan-terminators` `rbs-strength` `design-rbs` `assemble-operon` `fold-rna`
-`cofold-rna`
+`cofold-rna` `eval-rna-structure`
 `add-hmm-database` `get-hmm-database` `list-hmm-databases`
 `download-hmm-database` `delete-hmm-database`
 `get-active-hmm-database` `set-active-hmm-database`
@@ -493,6 +518,19 @@ shifts, every feature keeps its coordinates, and it's undoable.
 - `cofold-rna` answers the INTER-strand ΔG: a bound state needs at least one
   pair across the two strands, so strands that cannot pair report `+4.10`
   (duplex initiation alone), never one strand's own hairpin.
+- `eval-rna-structure` scores a structure you ALREADY have (a published
+  hairpin, a terminator you designed) under the same model, so its `dg` is
+  directly comparable with `fold-rna`'s. It evaluates what you give it — a
+  non-MFE structure scores worse, which is the point; it is not a check
+  that your structure is the most stable one.
+- `save-cassette` files an assembled cassette as a LINEAR library entry. It
+  takes `assemble-expression-cassette`'s own payload plus `{name, collection?,
+  notes?, force?}` and RE-RUNS the assembler — you do not hand it a sequence,
+  so a preview call shows exactly what will be saved. **It refuses a
+  frameshifted ORF with 422 unless `force: true`**, naming the element: with
+  `scrub_motifs: false` the assembler returns `ok: true` on an out-of-frame
+  construct, and filing that silently is a broken protein. Each layout
+  element is filed as a typed INSDC feature plus one CDS over the whole ORF.
 - `design-rbs` runs ~80 fold/cofold evaluations and blocks for a few seconds.
 - `diff-plasmid` is rotation- and RC-aware and reports `inverted_segments`;
   `multi-align` is the batch form (≤20 targets).
@@ -624,23 +662,48 @@ in-silico agarose gel from ladder/plasmid/digest/pcr lanes.
 
 ## Robotics — Opentrons OT-2
 
-`ot2-status` `ot2-calibration` `ot2-compile` `ot2-analyze` `ot2-run`
-`ot2-run-control` `ot2-position-check` `ot2-home` `ot2-disengage` `ot2-lights`
-`ot2-normalize` `ot2-plate-map`
+`ot2-discover` `ot2-status` `ot2-calibration` `ot2-compile` `ot2-deck-map`
+`ot2-analyze` `ot2-run` `ot2-run-control` `ot2-position-check` `ot2-home`
+`ot2-disengage` `ot2-lights` `ot2-normalize` `ot2-plate-map`
+`ot2-cherrypick`
 `save-custom-labware` `get-custom-labware` `list-custom-labware`
 `delete-custom-labware` `create-labware-collection`
 `list-labware-collections` `delete-labware-collection`
+`get-active-labware-collection` `set-active-labware-collection`
+`get-active-protocol-collection` `set-active-protocol-collection`
 
-Canonical order: `ot2-plate-map`/`ot2-normalize` (plan) → `ot2-compile` (offline
-validate) → `ot2-analyze` (the robot's own simulate, no motion) →
-`ot2-position-check` (motion, no liquid) → `ot2-run` → `ot2-status`.
+Canonical order: `ot2-discover` (find the robot) → `ot2-plate-map`/
+`ot2-normalize` (plan) → `ot2-compile` (offline validate) → `ot2-analyze` (the
+robot's own simulate, no motion) → `ot2-position-check` (motion, no liquid) →
+`ot2-run` → `ot2-status`.
+
+**Start with `ot2-discover`** when you don't already know the robot's address:
+every other `ot2-*` endpoint needs a `host`, the `ot2_host` setting is withheld
+from the agent allowlist, and so there is otherwise no way to learn it. It
+returns confirmed robots (a real `/health` with an Opentrons signature) plus
+`probed`, the number of addresses contacted — an empty `robots` means "nothing
+answered on those addresses", not "this network has no OT-2". It takes no host
+list; to contact one specific robot pass `host` to `ot2-status`.
+`ot2-deck-map` renders a plan's deck (slots 1-11 + trash) as text, offline —
+not to be confused with `ot2-plate-map`, which maps a collection onto one
+labware's wells.
 
 `ot2-run` and `ot2-position-check` are **gated physical actuation**: both need
 `{"confirm": true}` *and* a passing analysis, and refuse on an already-faulted
 robot. Without `confirm` you get an analysis-only result and no motion.
 `ot2-normalize` computes per-sample volumes to equalise DNA mass — pure compute,
 no robot needed. "A plate is a collection": `ot2-plate-map` maps a plasmid
-collection onto labware wells.
+collection onto labware wells, and `ot2-cherrypick` turns a selection of those
+plasmids — picked by NAME or id, not by coordinate — into transfer steps, using
+the same mapping so the two doors cannot name different wells for one plasmid.
+More picks than destination wells is refused (`422`, both counts named) rather
+than silently truncated; `allow_partial: true` reports the `unplaced` instead.
+A repeated destination well is refused too — it would pool two plasmids into
+one well and make the destination map wrong — and `overflow` reports plasmids
+past the source plate's capacity, the same figure `ot2-plate-map` gives. An
+unknown `new_tip` spelling is a `400` in both this and `ot2-normalize` rather
+than being silently swapped for the plan default, which would leave the steps
+naming a tip policy the robot will not run.
 
 ## Enzymes
 
@@ -685,11 +748,18 @@ Enzyme collections scope a restriction scan to what's actually on the bench.
 - **Every search in this cluster is egress-gated (403)** behind
   `allow_online_lookups` ("Allow Babs online database lookups"):
   `fpbase-search`, `uniprot-search`, `literature-search`, `genbank-search`,
-  `wikipedia-search`, `web-search`, `patent-search`, `read-url`, plus
-  `learn-start`, `ingest-url` and `recall-knowledge {web:true}`. That is a
+  `fetch-protein`, `wikipedia-search`, `web-search`, `patent-search`,
+  `read-url`, plus `learn-start`, `ingest-url` and
+  `recall-knowledge {web:true}`. That is a
   DIFFERENT setting from `allow_online_search`, which gates only `blast-online`
   and `hmmer-web` — see SKILL.md §7. `reference-lookup` and a plain
   `recall-knowledge` are local and ungated.
+- `fetch-protein` loads a PROTEIN record by accession. `fetch` is
+  nucleotide-only, so a `genbank-search {db: "protein"}` hit had nowhere
+  to go even though `blast` and `hmmscan` both take protein queries. It
+  returns the amino-acid `sequence` and loads nothing onto the canvas (a
+  protein is not a molecule the map can draw); feed it to `blast`,
+  `hmmscan` or `optimize-protein`.
 - `web-search` has **three providers** and its `provider` field names the one
   that answered, so read it rather than assuming: a self-hosted **SearXNG**
   when the user set `searxng_base_url` (open-source, keyless), else **Brave**
@@ -702,8 +772,26 @@ Enzyme collections scope a restriction scan to what's actually on the bench.
 
 ## Backup and maintenance
 
-`list-backups` `restore-backup` `list-pre-update-snapshots`
-`restore-pre-update-snapshot` `export-migrate-archive`
+`snapshot-data` `reclaim-disk` `list-backups` `restore-backup`
+`list-pre-update-snapshots` `restore-pre-update-snapshot`
+`export-migrate-archive` `cite`
+
+`cite` gives the APA reference, the BibTeX entry and the Zenodo concept
+DOI for the version that is actually running — use it for a methods
+section instead of writing a citation from memory. The DOI resolves to the
+newest release; `version` is what is running.
+
+**`snapshot-data` before a risky batch.** It takes a complete, restorable copy
+of the data on disk right now and returns an `id` that
+`restore-pre-update-snapshot` accepts — create, list, restore, all from here.
+Do not reach for the daily snapshot tier instead: it writes one copy per file
+per calendar day and the launch already took today's, so nothing you do
+mid-session is covered by it. Retention is shared with `splicecraft update`'s
+rollback copies (five, oldest first), so the reply reports what it `pruned`
+and refuses with `409` rather than take the last copy it did not make
+(`force: true` overrides). `reclaim-disk` does what a relaunch does — compress
+and prune backups, bound the spillover, GC orphan blobs, prune expired daily
+snapshots — and reports the bytes. It takes no parameter at all.
 
 `list-backups` with no `label` summarises every user-data file across the
 four-layer safety net (`legacy_bak`, `rotating_bak`, `snapshot`,

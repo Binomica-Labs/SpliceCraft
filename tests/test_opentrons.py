@@ -2445,3 +2445,576 @@ class TestNewCodeHardening:
         monkeypatch.setattr(ot2, "_ot2_set_lights", lambda host, on: ["not", "dict"])
         r = sc._AGENT_HANDLERS["ot2-lights"][0](None, {"host": "h", "on": True})
         assert r == {"ok": True, "on": True}           # falls back to requested state
+
+
+# ── Discovery + deck map (the agent side-doors, [INV-253]) ─────────────────────
+class TestDiscoverAndDeckMapEndpoints:
+    """`ot2-discover` and `ot2-deck-map`, added 2026-12-28 after a mechanical
+    parity scan found the UI's `OT2DiscoverModal` had no agent counterpart.
+
+    The sharp one is `ot2-discover`'s REFUSAL to take a host list.
+    `_ot2_discover` exempts its `extra_hosts` from the LAN-address filter —
+    they are the user's own config, not discovery — so an endpoint that passed
+    a caller's list through would hand an agent a probe it could aim off-LAN,
+    past the filter that exists to stop exactly that.
+    """
+
+    @staticmethod
+    def _H():
+        import splicecraft as sc
+        return sc._AGENT_HANDLERS
+
+    @staticmethod
+    def _stub(monkeypatch, *, robots=None, total=3, persisted="192.168.1.56"):
+        """Replace the sweep with a recorder. Returns the captured kwargs."""
+        import splicecraft_agent as ag
+        seen = {}
+
+        def _fake(**kw):
+            seen.update(kw)
+            progress = kw.get("on_progress")
+            if progress:
+                progress(total, total)
+            return list(robots or [])
+
+        monkeypatch.setattr(ot2, "_ot2_discover", _fake)
+        monkeypatch.setattr(ag, "_get_setting",
+                            lambda k, d=None: persisted if k == "ot2_host" else d)
+        return seen
+
+    # --- registration ---------------------------------------------------------
+    def test_both_endpoints_are_registered_as_reads(self):
+        H = self._H()
+        for name in ("ot2-discover", "ot2-deck-map"):
+            assert name in H, f"{name} is not registered"
+            assert H[name][1] is False, f"{name} must not be a write"
+
+    def test_deck_map_is_not_plate_map(self):
+        """Two different questions; both must exist and stay distinct."""
+        H = self._H()
+        assert H["ot2-deck-map"][0] is not H["ot2-plate-map"][0]
+
+    # --- the honest empty answer -----------------------------------------------
+    def test_probed_count_is_reported_beside_the_result(self, monkeypatch):
+        """An empty `robots` must be distinguishable from "nothing was looked
+        at" — the `guide-offtargets`/`searched_bp` discipline."""
+        self._stub(monkeypatch, robots=[], total=7)
+        r = self._H()["ot2-discover"][0](None, {})
+        assert r["robots"] == [] and r["n"] == 0
+        assert r["probed"] == 7, "an empty result with no `probed` reads as " \
+                                 "'this network has no OT-2'"
+
+    def test_nothing_probed_reports_zero(self, monkeypatch):
+        """No candidates at all → the sweep never fires on_progress."""
+        import splicecraft_agent as ag
+        monkeypatch.setattr(ot2, "_ot2_discover", lambda **kw: [])
+        monkeypatch.setattr(ag, "_get_setting", lambda k, d=None: "")
+        r = self._H()["ot2-discover"][0](None, {})
+        assert r["probed"] == 0 and r["n"] == 0
+
+    def test_found_robots_are_returned_verbatim(self, monkeypatch):
+        robot = {"host": "192.168.1.56", "name": "jacques", "model": "OT-2",
+                 "fw_version": "v7", "api_version": "2.14",
+                 "system_version": "v7.0", "serial": "OT2CEP", "source": "known"}
+        self._stub(monkeypatch, robots=[robot], total=1)
+        r = self._H()["ot2-discover"][0](None, {})
+        assert r["robots"] == [robot] and r["n"] == 1 and r["probed"] == 1
+
+    # --- the SSRF guard: no caller-supplied host list --------------------------
+    @pytest.mark.parametrize("key", ["extra_hosts", "hosts", "host"])
+    def test_caller_cannot_inject_a_probe_target(self, monkeypatch, key):
+        """An aimed probe is REFUSED by name, not dropped. `extra_hosts`
+        entries skip the LAN filter, so a passthrough would be an
+        agent-aimable probe — and silently sweeping the whole LAN for a caller
+        that named one address answers a question nobody asked."""
+        seen = self._stub(monkeypatch, persisted="192.168.1.56")
+        body, code = self._H()["ot2-discover"][0](
+            None, {key: ["169.254.169.254", "evil.example"]})
+        assert code == 400 and body["refused"] == [key]
+        assert "ot2-status" in body["error"], "the refusal must say where to go"
+        assert not seen, "the sweep ran anyway"
+
+    def test_discover_stays_readable_by_the_routing_key_guard(self):
+        """The aimed-probe refusal must not cost the endpoint its `[INV-252]`
+        guard. Spelled out as separate `if`s it reads; as a comprehension over
+        a constant tuple the walk answers None and the dispatcher stops
+        checking selectors entirely."""
+        import splicecraft_agent as sa
+        keys = sa._agent_payload_keys(sa._h_ot2_discover)
+        assert keys is not None, (
+            "ot2-discover is no longer analysable — every INV-251 selector "
+            "just went from a 400 back to silence")
+        assert {"host", "hosts", "extra_hosts", "mdns", "probe_timeout",
+                "max_hosts"} <= keys
+
+    def test_the_refusal_names_every_aimed_key_at_once(self, monkeypatch):
+        self._stub(monkeypatch)
+        body, code = self._H()["ot2-discover"][0](
+            None, {"host": "1.2.3.4", "extra_hosts": ["5.6.7.8"]})
+        assert code == 400 and body["refused"] == ["host", "extra_hosts"]
+
+    def test_no_persisted_host_means_no_extra_hosts(self, monkeypatch):
+        seen = self._stub(monkeypatch, persisted="")
+        self._H()["ot2-discover"][0](None, {})
+        assert seen["extra_hosts"] is None
+
+    # --- bounds are REFUSED, not silently clamped ------------------------------
+    @pytest.mark.parametrize("payload", [
+        {"probe_timeout": 0.0}, {"probe_timeout": 99}, {"probe_timeout": -1},
+    ])
+    def test_probe_timeout_out_of_range_is_refused(self, monkeypatch, payload):
+        seen = self._stub(monkeypatch)
+        out = self._H()["ot2-discover"][0](None, payload)
+        assert isinstance(out, tuple) and out[1] == 400
+        assert not seen, "the sweep ran despite an out-of-range timeout"
+
+    def test_max_hosts_over_the_cap_is_refused_and_names_the_cap(self, monkeypatch):
+        seen = self._stub(monkeypatch)
+        body, code = self._H()["ot2-discover"][0](
+            None, {"max_hosts": ot2._OT2_DISCOVER_MAX_HOSTS + 1})
+        assert code == 400
+        assert body["cap"] == ot2._OT2_DISCOVER_MAX_HOSTS
+        assert not seen, "the sweep ran despite an over-cap max_hosts"
+
+    @pytest.mark.parametrize("bad", [{"max_hosts": "lots"}, {"probe_timeout": "soon"},
+                                     {"max_hosts": float("inf")}])
+    def test_non_numeric_bounds_are_refused(self, monkeypatch, bad):
+        self._stub(monkeypatch)
+        out = self._H()["ot2-discover"][0](None, bad)
+        assert isinstance(out, tuple) and out[1] == 400
+
+    @pytest.mark.parametrize("bad", ["yes", 1, None, []])
+    def test_mdns_must_be_a_real_bool(self, monkeypatch, bad):
+        self._stub(monkeypatch)
+        out = self._H()["ot2-discover"][0](None, {"mdns": bad})
+        assert isinstance(out, tuple) and out[1] == 400
+
+    def test_in_range_bounds_reach_the_sweep(self, monkeypatch):
+        seen = self._stub(monkeypatch)
+        self._H()["ot2-discover"][0](
+            None, {"probe_timeout": 1.5, "max_hosts": 64, "mdns": False})
+        assert seen["probe_timeout"] == 1.5
+        assert seen["max_hosts"] == 64
+        assert seen["use_mdns"] is False
+
+    def test_defaults_are_the_module_defaults(self, monkeypatch):
+        seen = self._stub(monkeypatch)
+        r = self._H()["ot2-discover"][0](None, {})
+        assert seen["probe_timeout"] == ot2._OT2_DISCOVER_PROBE_TIMEOUT
+        assert seen["max_hosts"] == ot2._OT2_DISCOVER_MAX_HOSTS
+        assert seen["use_mdns"] is True and r["mdns"] is True
+
+    # --- failure modes ---------------------------------------------------------
+    def test_blocked_egress_is_a_403_not_a_crash(self, monkeypatch):
+        """The fail-closed demo hook raises URLError; a web-demo session must
+        get a clean refusal, never a 500."""
+        import urllib.error
+        import splicecraft_agent as ag
+
+        def _blocked(**kw):
+            raise urllib.error.URLError("OT-2 discovery is disabled in the demo")
+
+        monkeypatch.setattr(ot2, "_ot2_discover", _blocked)
+        monkeypatch.setattr(ag, "_get_setting", lambda k, d=None: "")
+        body, code = self._H()["ot2-discover"][0](None, {})
+        assert code == 403 and "unavailable" in body["error"]
+
+    def test_driver_error_is_a_502(self, monkeypatch):
+        import splicecraft_agent as ag
+
+        def _boom(**kw):
+            raise ot2.OT2Error("interface enumeration failed")
+
+        monkeypatch.setattr(ot2, "_ot2_discover", _boom)
+        monkeypatch.setattr(ag, "_get_setting", lambda k, d=None: "")
+        body, code = self._H()["ot2-discover"][0](None, {})
+        assert code == 502 and "enumeration" in body["error"]
+
+    # --- deck map --------------------------------------------------------------
+    def test_deck_map_renders_the_real_plan(self):
+        """Through the real renderer, not a stub — every slot the plan
+        occupies, plus the fixed trash, must appear."""
+        r = self._H()["ot2-deck-map"][0](None, _good_plan())
+        assert r["ok"] is True
+        deck = r["deck"]
+        assert isinstance(deck, str) and deck.strip()
+        for token in ("tiprack_300", "plate_24", "TRASH", "src", "dst"):
+            assert token in deck, f"{token} missing from the deck map:\n{deck}"
+
+    def test_deck_map_shows_canonical_load_names_not_aliases(self):
+        """The plan says `eppi_24`; the deck says `tuberack_24`. A caller
+        comparing the map against what it sent needs to know which it gets."""
+        deck = self._H()["ot2-deck-map"][0](None, _good_plan())["deck"]
+        assert "tuberack_24" in deck
+        assert "eppi_24" not in deck
+
+    def test_deck_map_accepts_a_nested_plan(self):
+        r = self._H()["ot2-deck-map"][0](None, {"plan": _good_plan()})
+        assert r["deck"] == self._H()["ot2-deck-map"][0](None, _good_plan())["deck"]
+
+    def test_deck_map_needs_no_robot(self, monkeypatch):
+        """Pure + offline: a deck map must not touch the transport."""
+        def _no(*a, **k):
+            raise AssertionError("ot2-deck-map made a network call")
+
+        monkeypatch.setattr(ot2, "_ot2_request_json", _no)
+        assert self._H()["ot2-deck-map"][0](None, _good_plan())["ok"] is True
+
+    @pytest.mark.parametrize("junk", [
+        {}, {"labware": {"src": "nonsense"}}, {"pipette": "nope"},
+        {"tips": {"labware": "nonexistent_rack", "slot": 8}},
+        {"tips": {"labware": "tiprack_300", "slot": 99}},
+    ])
+    def test_deck_map_is_tolerant_by_design(self, junk):
+        """A deck map is a VIEW: it renders whatever normalises, and
+        validation is `ot2-compile`'s job. What it must never do is 500 — so
+        this pins tolerance rather than a refusal, because a refusal here
+        would send a caller to `ot2-compile` for a picture it can already
+        have."""
+        out = self._H()["ot2-deck-map"][0](None, junk)
+        assert not isinstance(out, tuple), f"deck-map refused {junk!r}"
+        assert out["ok"] is True and isinstance(out["deck"], str)
+
+
+class TestCherryPickEndpoint:
+    """`ot2-cherrypick`, added 2026-12-29 — the last OT-2 parity gap.
+
+    Its `_NO_DOOR` reason said an agent could build the transfer list itself,
+    which held only if it also re-derived the row-major plasmid→well mapping
+    `ot2-plate-map` uses. `test_the_wells_agree_with_the_plate_map` is the
+    reason that mattered: two derivations of the same mapping is two chances
+    to aspirate the wrong well.
+
+    The other half is that `_ot2_cherrypick_steps` DROPS a pick once the
+    destination wells run out — silently, by `continue`. The UI notifies; an
+    endpoint cannot, so it refuses instead.
+    """
+
+    @staticmethod
+    def _H():
+        import splicecraft as sc
+        return sc._AGENT_HANDLERS
+
+    def _call(self, payload):
+        return self._H()["ot2-cherrypick"][0](None, payload)
+
+    # ── [INV-257] hardening round, 2026-12-29 ──────────────────────────
+
+    def test_a_repeated_destination_well_is_refused(self):
+        """The source side de-duplicates; the destination side could not,
+        because a repeat there is a different operation — it pools two
+        plasmids into one well, and the destination plate IS the identity
+        map this endpoint produces.
+
+        Pre-fix this returned 200 with two transfers into one well.
+        """
+        out = self._call({"src": "src", "dst": "dst", "volume": 5,
+                          "wells": ["A1", "B1"], "dst_wells": ["C1", "C1"]})
+        assert isinstance(out, tuple) and out[1] == 422, out
+        assert out[0]["duplicates"] == ["C1"], out[0]
+        assert "pooling" in out[0]["error"]
+
+    def test_a_repeated_destination_is_not_merely_de_duplicated(self):
+        """Dropping the second silently would LOSE a pick — the opposite
+        failure. Nothing may be emitted at all."""
+        out = self._call({"src": "src", "dst": "dst", "volume": 5,
+                          "wells": ["A1", "B1"], "dst_wells": ["C1", "C1"]})
+        assert isinstance(out, tuple)
+        assert "steps" not in out[0]
+
+    @pytest.mark.parametrize("nt", ["always", "once", "never"])
+    def test_every_real_tip_policy_is_accepted(self, nt):
+        out = self._call({"src": "s", "dst": "d", "volume": 5,
+                          "wells": ["A1"], "dst_wells": ["B1"],
+                          "new_tip": nt})
+        assert not isinstance(out, tuple), out
+        assert out["steps"][0]["new_tip"] == nt
+        assert out["new_tip"] == nt
+
+    def test_an_unknown_tip_policy_is_refused_not_silently_replaced(self):
+        """`_ot2_normalize_step` swaps an unknown spelling for the plan
+        default, so the returned steps would name a policy the robot will
+        not run. The substitution is in the safe direction; a plan that
+        does not say what it does is still refused.
+
+        Pre-fix this returned 200 with `new_tip: 'nver'` in the steps,
+        which compile then ran as 'always'.
+        """
+        out = self._call({"src": "s", "dst": "d", "volume": 5,
+                          "wells": ["A1"], "dst_wells": ["B1"],
+                          "new_tip": "nver"})
+        assert isinstance(out, tuple) and out[1] == 400, out
+        assert "always" in out[0]["error"] and "once" in out[0]["error"]
+
+    def test_normalize_refuses_the_same_unknown_tip_policy(self):
+        """`ot2-normalize` emits steps the same way and had the same
+        pass-through. One hazard, one rule."""
+        out = self._H()["ot2-normalize"][0](None, {
+            "items": [{"name": "a", "well": "A1", "concentration": 100.0}],
+            "target_ng": 200.0, "src": "src", "dst": "dst",
+            "dst_labware": "plate_96", "new_tip": "nver"})
+        assert isinstance(out, tuple) and out[1] == 400, out
+        assert "new_tip" in out[0]["error"]
+
+    def test_a_collection_bigger_than_its_plate_reports_the_overflow(
+            self, monkeypatch):
+        """`zip` truncates at the plate's capacity. `ot2-plate-map` reports
+        `overflow`; this endpoint's docstring promises the two cannot
+        disagree, so it reports the same figure under the same name.
+
+        Pre-fix picking "the lot" returned the first 96 and said nothing.
+        """
+        names = tuple(f"p{i}" for i in range(100))
+        self._plate(monkeypatch, names=names)
+        out = self._call({"src": "src", "dst": "dst", "volume": 5,
+                          "collection": "Picks", "labware": "plate_96",
+                          "dst_labware": "plate_96"})
+        assert not isinstance(out, tuple), out
+        assert out["overflow"] == 4, (
+            f"100 plasmids on a 96-well plate leaves 4 with no well: {out}")
+        pm = self._H()["ot2-plate-map"][0](None, {"collection": "Picks",
+                                                  "labware": "plate_96"})
+        assert pm["overflow"] == out["overflow"], (
+            "the two doors must report the same overflow")
+
+    def test_a_misspelled_pick_is_visible_in_ignored(self, monkeypatch):
+        """`picks` instead of `pick` silently widened to the WHOLE plate —
+        the SC-D footgun `_agent_ignored_keys` exists for.
+
+        Pre-fix the response had no `ignored` key at all.
+        """
+        self._plate(monkeypatch)
+        out = self._call({"src": "src", "dst": "dst", "volume": 5,
+                          "collection": "Picks", "labware": "plate_96",
+                          "dst_labware": "plate_96",
+                          "picks": ["pGFP-1"]})
+        assert not isinstance(out, tuple), out
+        assert out["ignored"] == ["picks"], (
+            f"the whole plate was taken; the caller must be able to see "
+            f"which key was dropped: {out.get('ignored')}")
+        assert out["n"] == 4, "and it really did take the lot"
+
+    def test_every_consumed_key_is_absent_from_ignored(self, monkeypatch):
+        """The `known` tuple must not drift from what the handler reads, or
+        `ignored` starts naming keys that DID take effect."""
+        self._plate(monkeypatch)
+        out = self._call({"src": "src", "dst": "dst", "volume": 5,
+                          "collection": "Picks", "labware": "plate_96",
+                          "pick": ["pGFP-1"], "dst_labware": "plate_96",
+                          "dst_wells": ["H12"], "new_tip": "once",
+                          "allow_partial": True})
+        assert not isinstance(out, tuple), out
+        assert out["ignored"] == [], out["ignored"]
+
+    @staticmethod
+    def _plate(monkeypatch, names=("pGFP-1", "pRFP-2", "pBFP-3", "pYFP-4")):
+        """A real collection row set, read through the real
+        `_iter_collections_readonly` seam the endpoint uses."""
+        import splicecraft_agent as ag
+        col = {"name": "Picks",
+               "plasmids": [{"id": f"id-{n}", "name": n} for n in names]}
+        monkeypatch.setattr(ag, "_iter_collections_readonly", lambda: [col])
+        return col
+
+    BASE = {"src": "src", "dst": "dst", "volume": 5.0,
+            "collection": "Picks", "labware": "plate_96",
+            "dst_labware": "plate_96"}
+
+    # --- registration ---------------------------------------------------------
+    def test_registered_as_a_read(self):
+        H = self._H()
+        assert "ot2-cherrypick" in H
+        assert H["ot2-cherrypick"][1] is False, (
+            "it computes steps and touches no robot and no data — a write "
+            "flag would refuse it under --read-only for nothing")
+
+    def test_it_is_readable_by_the_routing_key_guard(self):
+        """It picks the COLLECTION it cherry-picks from, so a dropped
+        `collection` changes which plate is aspirated. The walk could not see
+        that until `_ot2_opt_float` became a keyed reader ([INV-256])."""
+        import splicecraft as sc
+        import splicecraft_agent as ag
+        keys = ag._agent_payload_keys(sc._AGENT_HANDLERS["ot2-cherrypick"][0])
+        assert keys is not None, (
+            "unreadable means the dispatcher skips the guard entirely")
+        assert {"collection", "wells", "src", "dst", "volume"} <= set(keys)
+
+    # --- the mapping ----------------------------------------------------------
+    def test_the_wells_agree_with_the_plate_map(self, monkeypatch):
+        self._plate(monkeypatch)
+        mapped = self._H()["ot2-plate-map"][0](
+            None, {"collection": "Picks", "labware": "plate_96"})
+        assert not isinstance(mapped, tuple), mapped
+        by_name = {v["name"]: w for w, v in mapped["map"].items()}
+        out = self._call({**self.BASE, "pick": ["pBFP-3", "pGFP-1"]})
+        assert not isinstance(out, tuple), out
+        assert [s["from"] for s in out["steps"]] == [
+            f"src:{by_name['pBFP-3']}", f"src:{by_name['pGFP-1']}"], (
+            "the two doors must name the same well for the same plasmid")
+
+    def test_pick_order_is_the_callers(self, monkeypatch):
+        self._plate(monkeypatch)
+        out = self._call({**self.BASE, "pick": ["pYFP-4", "pGFP-1"]})
+        assert [p["name"] for p in out["picks"]] == ["pYFP-4", "pGFP-1"]
+
+    def test_destinations_fill_in_order(self, monkeypatch):
+        self._plate(monkeypatch)
+        out = self._call({**self.BASE, "pick": ["pRFP-2", "pBFP-3"]})
+        assert [s["to"] for s in out["steps"]] == ["dst:A1", "dst:A2"]
+
+    def test_a_repeated_pick_is_not_pipetted_twice(self, monkeypatch):
+        """One well cannot fill two destinations — the second draw is from a
+        well the first already emptied by `volume`."""
+        self._plate(monkeypatch)
+        out = self._call({**self.BASE, "pick": ["pGFP-1", "pGFP-1"]})
+        assert out["n"] == 1, out["picks"]
+
+    def test_an_id_selects_as_well_as_a_name(self, monkeypatch):
+        self._plate(monkeypatch)
+        out = self._call({**self.BASE, "pick": ["id-pRFP-2"]})
+        assert not isinstance(out, tuple), out
+        assert out["picks"][0]["name"] == "pRFP-2"
+
+    def test_omitting_pick_takes_the_whole_plate(self, monkeypatch):
+        self._plate(monkeypatch)
+        out = self._call(dict(self.BASE))
+        assert out["n"] == 4
+
+    def test_bare_wells_need_no_collection(self, monkeypatch):
+        out = self._call({"src": "src", "dst": "dst", "volume": 2,
+                          "wells": ["A1", "b2"], "dst_labware": "plate_96"})
+        assert not isinstance(out, tuple), out
+        assert [s["from"] for s in out["steps"]] == ["src:A1", "src:B2"], (
+            "a well name is normalised, not passed through as typed")
+
+    # --- the refusals ---------------------------------------------------------
+    def test_a_typod_plasmid_is_404_naming_it(self, monkeypatch):
+        """A typo must not quietly become a shorter run."""
+        self._plate(monkeypatch)
+        out = self._call({**self.BASE, "pick": ["pGFP-1", "pGPF-9"]})
+        assert isinstance(out, tuple) and out[1] == 404, out
+        assert "pGPF-9" in out[0]["error"] and out[0]["missing"] == ["pGPF-9"]
+
+    def test_overflow_is_refused_not_truncated(self, monkeypatch):
+        self._plate(monkeypatch)
+        out = self._call({**self.BASE, "dst_wells": ["A1", "A2"],
+                          "dst_labware": ""})
+        assert isinstance(out, tuple) and out[1] == 422, out
+        assert out[0]["n_picks"] == 4 and out[0]["n_dst_wells"] == 2, (
+            "both counts named — 'too many' alone does not say how many fit")
+
+    def test_allow_partial_reports_every_unplaced_pick(self, monkeypatch):
+        self._plate(monkeypatch)
+        out = self._call({**self.BASE, "dst_wells": ["A1", "A2"],
+                          "dst_labware": "", "allow_partial": True})
+        assert not isinstance(out, tuple), out
+        assert out["n"] == 2
+        assert [p["name"] for p in out["unplaced"]] == ["pBFP-3", "pYFP-4"], (
+            "the overflow is named, not counted — the caller has to know "
+            "WHICH plasmids did not make it onto the plate")
+
+    def test_one_plate_with_defaulted_destinations_is_refused(self,
+                                                              monkeypatch):
+        """Destinations fill from A1 over samples still to be read — the
+        same hazard `ot2-normalize` refuses, refused the same way."""
+        self._plate(monkeypatch)
+        out = self._call({**self.BASE, "src": "p1", "dst": "p1"})
+        assert isinstance(out, tuple) and out[1] == 400, out
+        assert "same labware" in out[0]["error"]
+
+    def test_one_plate_may_cherry_pick_into_free_wells(self, monkeypatch):
+        """Refusing one plate outright was the wrong fix in `ot2-normalize`
+        too: column 1 into column 7 is a real replate."""
+        self._plate(monkeypatch)
+        out = self._call({**self.BASE, "src": "p1", "dst": "p1",
+                          "dst_wells": ["G1", "G2", "G3", "G4"],
+                          "dst_labware": ""})
+        assert not isinstance(out, tuple), out
+        assert out["n"] == 4
+
+    def test_a_destination_that_is_a_picked_well_is_refused(self,
+                                                            monkeypatch):
+        self._plate(monkeypatch)
+        out = self._call({**self.BASE, "src": "p1", "dst": "p1",
+                          "dst_wells": ["A1", "A2", "A3", "A4"],
+                          "dst_labware": ""})
+        assert isinstance(out, tuple) and out[1] == 400, out
+        assert "read and written" in out[0]["error"]
+
+    def test_both_selectors_is_422(self, monkeypatch):
+        self._plate(monkeypatch)
+        out = self._call({**self.BASE, "wells": ["A1"]})
+        assert isinstance(out, tuple) and out[1] == 422, out
+
+    def test_neither_selector_is_400(self):
+        out = self._call({"src": "a", "dst": "b", "volume": 1,
+                          "dst_labware": "plate_96"})
+        assert isinstance(out, tuple) and out[1] == 400, out
+
+    @pytest.mark.parametrize("bad", [None, 0, -1, "", "5 uL", True])
+    def test_a_bad_volume_is_400(self, monkeypatch, bad):
+        """These feed `ot2-compile` → `ot2-run` on a real robot, so a
+        silently-substituted volume is a mis-pipetted plate."""
+        self._plate(monkeypatch)
+        out = self._call({**self.BASE, "volume": bad})
+        assert isinstance(out, tuple) and out[1] == 400, (bad, out)
+
+    @pytest.mark.parametrize("key", ["src", "dst"])
+    def test_a_missing_plate_id_is_400(self, monkeypatch, key):
+        self._plate(monkeypatch)
+        out = self._call({**self.BASE, key: ""})
+        assert isinstance(out, tuple) and out[1] == 400, out
+
+    def test_an_unknown_labware_is_400(self, monkeypatch):
+        self._plate(monkeypatch)
+        out = self._call({**self.BASE, "labware": "no_such_rack_xyz"})
+        assert isinstance(out, tuple) and out[1] == 400, out
+        assert "geometry" in out[0]["error"]
+
+    def test_a_bad_well_name_is_400(self):
+        out = self._call({"src": "a", "dst": "b", "volume": 1,
+                          "wells": ["A1", "ZZ99999"],
+                          "dst_labware": "plate_96"})
+        assert isinstance(out, tuple) and out[1] == 400, out
+
+    def test_an_unknown_collection_is_404(self, monkeypatch):
+        self._plate(monkeypatch)
+        out = self._call({**self.BASE, "collection": "NotHere"})
+        assert isinstance(out, tuple) and out[1] == 404, out
+
+    # --- the steps are real --------------------------------------------------
+    def test_the_steps_pass_the_plan_validator(self, monkeypatch):
+        """A compile is not the bar for this subsystem — `_ot2_validate_plan`
+        is (a wrong well or volume is a crash or a ruined plate)."""
+        self._plate(monkeypatch)
+        out = self._call(dict(self.BASE))
+        # A p20 because a cherry-pick moves microlitres: the p300's floor is
+        # 30 µL, and asking the validator to bless 5 µL on one is asking it to
+        # bless an inaccurate dispense.
+        plan = {"pipette": "p20_single_gen2",
+                "tips": [{"labware": "opentrons_96_tiprack_20ul", "slot": 1}],
+                "labware": {"src": {"labware": "corning_96_wellplate_360ul_flat",
+                                    "slot": 2},
+                            "dst": {"labware": "corning_96_wellplate_360ul_flat",
+                                    "slot": 3}},
+                "steps": out["steps"]}
+        report = ot2._ot2_validate_plan(plan)
+        assert not report["errors"], report["errors"]
+        assert not report["warnings"], report["warnings"]
+
+    def test_the_validator_still_warns_on_a_volume_the_pipette_cannot_hit(
+            self, monkeypatch):
+        """The check above is only worth having if it can fail: the same
+        steps on a p300 must draw the below-minimum warning."""
+        self._plate(monkeypatch)
+        out = self._call(dict(self.BASE))
+        report = ot2._ot2_validate_plan({
+            "pipette": "p300_single",
+            "tips": [{"labware": "opentrons_96_tiprack_300ul", "slot": 1}],
+            "labware": {"src": {"labware": "corning_96_wellplate_360ul_flat",
+                                "slot": 2},
+                        "dst": {"labware": "corning_96_wellplate_360ul_flat",
+                                "slot": 3}},
+            "steps": out["steps"]})
+        assert any("below the p300_single minimum" in w
+                   for w in report["warnings"]), report

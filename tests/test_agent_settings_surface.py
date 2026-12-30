@@ -261,3 +261,118 @@ class TestGetSettingsReportsTheWholeSurface:
         seen = set(body["settings"]) | set(body["withheld"])
         missing = sorted(_schema_keys() - seen)
         assert not missing, f"invisible to agents: {missing}"
+
+
+class TestPointerSettingsMustPointAtSomething:
+    """[INV-254] — a setting whose VALUE names a local entity may not be aimed
+    at one that does not exist.
+
+    `set-setting`'s own refusal text for a withheld `dedicated_endpoint` key
+    says that endpoint "does the referential checks this door cannot" — and
+    that was true of exactly one key. `active_collection` routes through the
+    guarded switch; `active_enzyme_collection` has a dedicated endpoint that
+    refuses an unknown name while `set-setting` took one with a 200, and the
+    protocol / labware / grammar / model-collection pointers had no check at
+    any door.
+
+    It is not inert. `_active_enzyme_allowed_set` reads a MISSING collection
+    as `None`, and `None` means "scan the full master catalog" — the hazard
+    that function's own docstring names, *"the widest possible answer,
+    presented as theirs"*, closed in 2026-09-22 for unresolvable ENZYMES and
+    left open for an unresolvable collection NAME.
+    """
+
+    @staticmethod
+    def _set(key, value):
+        import splicecraft_agent as ag
+        return sc._state._AGENT_HANDLERS["set-setting"][0](
+            None, {"key": key, "value": value})
+
+    # --- the pinned scope ------------------------------------------------
+    def test_settings_referents_are_complete(self):
+        """Every allowlist key that NAMES something is either checked or
+        excused by name. The failure this guards is the one it fixes:
+        a rule applied to a fraction of its scope."""
+        import splicecraft_agent as ag
+        named = {k for k in ag._AGENT_SETTINGS_ALLOWLIST
+                 if k.startswith("active_") or k.endswith("_collection")}
+        classified = set(ag._AGENT_SETTINGS_REFERENTS) | set(
+            ag._AGENT_SETTINGS_NO_REFERENT)
+        missing = sorted(named - classified)
+        assert not missing, (
+            f"allowlist key(s) that name an entity with no referent check "
+            f"and no written reason: {missing}")
+
+    def test_no_key_is_both_checked_and_excused(self):
+        import splicecraft_agent as ag
+        both = sorted(set(ag._AGENT_SETTINGS_REFERENTS)
+                      & set(ag._AGENT_SETTINGS_NO_REFERENT))
+        assert not both, both
+
+    def test_every_referent_key_is_writable(self):
+        """A referent check on a withheld key would be dead code."""
+        import splicecraft_agent as ag
+        for key in ag._AGENT_SETTINGS_REFERENTS:
+            assert key in ag._AGENT_SETTINGS_ALLOWLIST, key
+
+    def test_excuses_are_explained(self):
+        import splicecraft_agent as ag
+        for key, why in ag._AGENT_SETTINGS_NO_REFERENT.items():
+            assert len(why) >= 30, f"{key}: {why!r} says too little"
+
+    # --- the refusal itself ----------------------------------------------
+    @pytest.mark.parametrize("key", [
+        "active_enzyme_collection", "active_protocol_collection",
+        "active_labware_collection", "active_grammar",
+        "babs_model_collection",
+    ])
+    def test_an_unknown_name_is_refused_with_404(self, key):
+        out = self._set(key, "NoSuchThing-ZZZ")
+        assert isinstance(out, tuple), (
+            f"set-setting accepted a dangling {key} pointer")
+        body, code = out
+        assert code == 404
+        assert "NoSuchThing-ZZZ" in body["error"]
+        assert body["key"] == key
+
+    @pytest.mark.parametrize("key", [
+        "active_enzyme_collection", "active_protocol_collection",
+        "active_labware_collection", "babs_model_collection",
+    ])
+    def test_the_pointer_can_still_be_cleared(self, key):
+        """Empty means "none selected" and must stay allowed — the check is
+        about aiming at nothing, not about being unset."""
+        out = self._set(key, "")
+        assert not isinstance(out, tuple), f"clearing {key} was refused: {out}"
+        assert out["ok"] is True
+
+    def test_a_real_collection_is_still_accepted(self):
+        """The check must not refuse the valid case — driven through the real
+        creator and the real resolver, not a patched stand-in, because a stub
+        of `_find_protocol_collection` IS the mechanism under test."""
+        H = sc._state._AGENT_HANDLERS
+        made = H["create-protocol-collection"][0](None, {"name": "ParityBench"})
+        assert not isinstance(made, tuple), made
+        out = self._set("active_protocol_collection", "ParityBench")
+        assert not isinstance(out, tuple), out
+        assert out["value"] == "ParityBench"
+        # and the dedicated endpoint agrees about what is now active
+        got = H["get-active-protocol-collection"][0](None, {})
+        assert got["name"] == "ParityBench"
+
+    def test_the_default_grammar_resolves(self):
+        """`active_grammar`'s own default must pass its own check, or a
+        settings round-trip through the default value would 404."""
+        import splicecraft_agent as ag
+        _validator, default = ag._AGENT_SETTINGS_ALLOWLIST["active_grammar"]
+        resolve, _noun = ag._AGENT_SETTINGS_REFERENTS["active_grammar"]
+        assert resolve(default) is not None, (
+            f"the default grammar {default!r} does not resolve")
+
+    def test_defaults_of_every_referent_key_are_clearable_or_real(self):
+        import splicecraft_agent as ag
+        for key, (resolve, _noun) in ag._AGENT_SETTINGS_REFERENTS.items():
+            _v, default = ag._AGENT_SETTINGS_ALLOWLIST[key]
+            if default:
+                assert resolve(default) is not None, (
+                    f"{key}'s default {default!r} does not resolve")

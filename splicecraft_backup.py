@@ -933,6 +933,53 @@ def _safe_snapshot_token(s: str, max_len: int = 32) -> str:
     return cleaned[:max_len]
 
 
+def _pre_update_retention_pool(backup_dir: Path) -> "list[tuple[float, Path]]":
+    """Every directory a retention sweep of `backup_dir` would COUNT,
+    newest first as `(mtime, path)`. Empty when the sweep would refuse
+    the directory outright (missing, symlinked, or resolving to a
+    filesystem root), because then it prunes nothing.
+
+    THE one enumeration: `_enforce_pre_update_retention` prunes
+    `pool[keep:]`, and anything predicting what a new snapshot will cost
+    reads the same list. Two enumerations is what this function exists to
+    prevent — the sweep counts every `_PRE_UPDATE_NAME_RE` directory,
+    while `_list_pre_update_snapshots` SKIPS one whose manifest is
+    missing, oversized or unparseable. Predicting from the listing
+    therefore under-counts the pool, and the agent API's `snapshot-data`
+    guard — the one that refuses to prune the last recovery copy the
+    caller did not take (sacred invariant #39) — measured 0 doomed where
+    the sweep then deleted an update rollback, reporting it only
+    afterwards ([INV-257], 2026-12-29).
+    """
+    try:
+        if not backup_dir.is_dir():
+            return []
+        # Mirrors the sweep's own refusals, so a caller predicting
+        # against a symlinked or root backup_dir gets the sweep's real
+        # answer (nothing is pruned) rather than a confident wrong one.
+        if backup_dir.is_symlink():
+            return []
+        resolved = backup_dir.resolve()
+        if resolved.parent == resolved:
+            return []
+        pool: "list[tuple[float, Path]]" = []
+        for p in backup_dir.iterdir():
+            if not p.is_dir() or p.is_symlink():
+                continue
+            if not _PRE_UPDATE_NAME_RE.match(p.name):
+                # Foreign directory — not one of ours. Leave alone.
+                continue
+            try:
+                pool.append((p.stat().st_mtime, p))
+            except OSError:
+                continue
+    except OSError as exc:
+        _log.warning("Pre-update pool enumeration failed: %s", exc)
+        return []
+    pool.sort(key=lambda e: e[0], reverse=True)  # newest first
+    return pool
+
+
 def _enforce_pre_update_retention(backup_dir: Path,
                                     keep: int = _PRE_UPDATE_SNAPSHOT_RETENTION
                                     ) -> None:
@@ -976,21 +1023,10 @@ def _enforce_pre_update_retention(backup_dir: Path,
                 backup_dir,
             )
             return
-        snaps = []
-        for p in backup_dir.iterdir():
-            if not p.is_dir():
-                continue
-            if p.is_symlink():
-                # Don't follow symlinks during cleanup either.
-                continue
-            if not _PRE_UPDATE_NAME_RE.match(p.name):
-                # Foreign directory — not one of ours. Leave alone.
-                continue
-            try:
-                snaps.append((p.stat().st_mtime, p))
-            except OSError:
-                continue
-        snaps.sort(reverse=True)  # newest first
+        # Enumeration lives in `_pre_update_retention_pool` so that what
+        # this sweep DELETES and what a caller PREDICTS it will delete can
+        # never be two different lists — see that function's note.
+        snaps = _pre_update_retention_pool(backup_dir)
         for _, old in snaps[keep:]:
             try:
                 shutil.rmtree(old, ignore_errors=False)

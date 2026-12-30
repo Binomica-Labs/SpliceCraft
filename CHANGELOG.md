@@ -14,6 +14,123 @@
 
 ---
 
+## [1.3.32] — 2026-12-29
+
+### New features
+
+- **Fourteen new agent endpoints, and a machine-checked map of what still has
+  no door.** Every command in the app is supposed to be reachable by an agent
+  too. That parity was last checked by hand in October, and nothing pinned the
+  result — twenty-six endpoints landed in the ten weeks after, so a new button
+  with no matching endpoint, or an engine that no endpoint could reach, went
+  back to being invisible. It is now checked automatically on every test run:
+  every command is either mapped to the endpoints that do its job or written
+  down as deliberately UI-only, with the reason. The check works in both
+  directions, so an entry that gains a door has to be removed rather than left
+  as fiction, and it fails rather than passing quietly when it cannot read
+  something.
+
+  The measurement was reassuring — the surface was already in good shape, and
+  the gaps were concentrated rather than spread thin. The backlog it found is
+  now empty, and two of the last items were closed by deleting the entry
+  instead of building anything: checking first showed one capability was
+  already better covered through another endpoint than it was in the app.
+
+- **Take a full, restorable copy of your data whenever you want.**
+  `snapshot-data` captures every data file and directory right now — the thing
+  to call before a risky batch of changes — and hands back the id that restores
+  it, so create, list and restore are one loop. Previously the only complete
+  copies were the one taken at launch each day and the one taken before an
+  update, neither of which helps mid-session. `reclaim-disk` goes the other
+  way and reclaims the space the backup safety nets have built up, doing only
+  what a relaunch would already do, and both report exactly what they removed.
+- **Save an assembled expression cassette into your library.** The assembler
+  would tell you whether a cassette's frame, motifs, scars and repeats were
+  sound, and then there was no way to keep the construct. `save-cassette` files
+  it with every element as a properly typed feature. It re-runs the assembler
+  rather than trusting what it is handed, and refuses a frameshifted cassette
+  unless you insist — a saved construct outlives the conversation that built
+  it.
+- **Pull a plasmid's annotations into your feature library.** `capture-features`
+  takes the features off a record so you can re-annotate them onto other
+  constructs; an agent could add features to the open plasmid but had no way to
+  put one in the library.
+- **Finding the robot, and seeing the deck without one.** `ot2-discover`
+  answers *where is the OT-2*: it sweeps your own network, including the USB
+  link, confirms each candidate with a real health check and reports how many
+  addresses it contacted beside what it found — so an empty answer reads as
+  "nothing replied on these addresses", never "you have no robot". Every other
+  OT-2 call needs an address, so without this an agent on a fresh machine
+  could neither find the robot nor be told where it was. `ot2-deck-map` draws a
+  planned deck as a text grid offline, no robot attached.
+- **Cherry-pick by plasmid name instead of by well.** `ot2-cherrypick` builds
+  the steps to pull named plasmids off a plated collection into a fresh plate,
+  resolving names through the same mapping the plate map reports — so the two
+  cannot disagree about which well a plasmid is in.
+- **Paste a codon-usage table in the format you exported it in.** A usage table
+  can now be pasted as-is, counts per thousand and all, instead of being
+  retyped as whole numbers.
+- **Smaller additions.** `fetch-protein` loads a protein record by accession,
+  which a protein search hit previously had no way to follow up on. `cite`
+  hands back the APA reference, BibTeX entry and DOI for the version you are
+  actually running. `eval-rna-structure` scores a structure you already have on
+  the same scale the folder reports. The active protocol and labware
+  collections can be read and set directly. And a GenBank file the reader had
+  to repair now says so through the API as well as in the app, so an agent is
+  told when the record it loaded is not quite the file on disk.
+
+### Bug fixes
+
+- **A mistyped collection name silently widened every restriction scan.**
+  Setting the active enzyme collection through the general settings door
+  checked the *shape* of the name and never that the collection existed, so a
+  typo was accepted and stuck — while the dedicated endpoint for the same
+  setting refused the very same name. It was not a harmless mismatch: a
+  collection that cannot be found reads as *no* collection, and no collection
+  means scan the full master catalog, so a carefully narrowed list quietly
+  became the widest possible answer, still presented as yours. Settings that
+  name something — your enzyme, protocol or labware collection, your grammar,
+  the assistant's model collection — are now checked against what exists before
+  being written, and refused when they would point at nothing. Clearing one is
+  still fine; "none selected" is a real state.
+- **A pasted codon table missing an amino acid was stored without comment.**
+  The optimizer only raises on a missing residue when a protein actually
+  contains it, so a partial table looked fine until the first construct that
+  needed that residue — and the error then named the amino acid rather than the
+  table it came from. Both paths that accept a pasted table, the Import tab and
+  the agent endpoint, now turn it away where you paste it and name the
+  residues. The test is coverage, not codon count: an export that omits
+  zero-count rows is still fine, as long as every amino acid keeps at least one
+  codon.
+
+### Hardening
+
+- **An on-demand snapshot could have deleted your update rollback.** Found
+  while hardening the new endpoint, before it ever shipped: these copies share
+  a retention pool with the copies taken before an update, five kept and the
+  oldest pruned. The guard meant to protect the last copy the endpoint did not
+  itself take predicted the pruning from a *different* list than the sweep
+  deletes from, so it measured nothing at risk, reported success, and removed
+  the previous release's rollback. Prediction and action now read the same
+  list, both name what they would remove, and a call that would take the last
+  such copy is refused unless you override it.
+- **The cherry-pick endpoint emitted three things it did not say.** A repeated
+  destination well pooled two different plasmids into one and reported success;
+  a misspelled tip policy was quietly replaced with the plan's default, leaving
+  the returned steps naming something the robot would not do; and a collection
+  bigger than its plate was truncated without mention. All three are now
+  refused or reported by name.
+- **The assistant's endpoint catalogue stopped being truncated.** Adding
+  endpoints pushed the full list past the size limit for a tool result, which
+  is the old failure where it came back as a fraction of what exists. The
+  catalogue now has its own budget, because completeness is the whole point of
+  it, while every other result keeps the tighter one.
+- A cassette saved to the library gets its name cleaned up for the GenBank
+  record going in, rather than leaving an invalid accession line for another
+  tool to choke on.
+
+---
+
 ## [1.3.31] — 2026-12-28
 
 ### Documentation

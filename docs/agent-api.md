@@ -224,7 +224,7 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 
 ## Endpoint inventory
 
-~308 endpoints across:
+~324 endpoints across:
 
 - **Records** — `new-plasmid` (create from a raw sequence, the Ctrl+N
   flow; pass `parts: [[start, end], …]` on a feature to author a SPLICED
@@ -739,8 +739,21 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 
   Three tables ship — E. coli K12, *Nicotiana tabacum* (4097) and *N.
   benthamiana* (4100) — and `add-codon-table` fetches any other host from
-  Kazusa by taxid, builds one from an NCBI genome, or imports a local CDS
-  FASTA. `list-codon-tables` reports each table's `n_codons`, the total it was
+  Kazusa by taxid, builds one from an NCBI genome, imports a local CDS
+  FASTA, or takes a pasted usage table verbatim with
+  `{"source": "tsv", "text": "..."}`. Prefer `tsv` to `raw` for an exported
+  table: `raw` takes integer counts and a frequency-per-thousand export has
+  fractional ones, which leaves the caller choosing the count column and its
+  scale — the one decision with a recorded way to put a synonymy family 1000x
+  apart and invert the host's preference. The `tsv` parser decides it once for
+  the whole file. Either source is refused with a `422` and a `missing_aas`
+  list if the table cannot encode some amino acid at all: optimization raises
+  only for a protein that CONTAINS the missing residue, so a stored partial
+  table reads as fine until the first construct that needs it — and the error
+  then names the amino acid, not the table. The test is coverage, not codon
+  count: an export that omits zero-count rows is fine as long as every residue
+  keeps one codon (a missing `ATA` is fine while `ATT`/`ATC` remain; a missing
+  `ATG` is not, Met having only the one). `list-codon-tables` reports each table's `n_codons`, the total it was
   counted from, because that is what decides how far to trust it: the
   benthamiana table comes from 100 CDS / 43,763 codons against tobacco's 1,534
   CDS / 609,684 — plenty for per-codon frequencies, a thin sample of genes.
@@ -1493,8 +1506,26 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   when every name was ambiguous), and one that removed some answers `ok: true`
   with `partial: true` and a `warnings` line for what it left. `copy-plasmids`
   / `move-plasmids` answer the same way.
-- **Data safety** — list-backups, restore-backup,
-  list-pre-update-snapshots, restore-pre-update-snapshot. Restoring a
+- **Data safety** — snapshot-data, reclaim-disk, list-backups, restore-backup,
+  list-pre-update-snapshots, restore-pre-update-snapshot. `snapshot-data`
+  takes a complete, restorable copy of the user's data **right now** — the
+  thing to call before a risky batch — and returns an `id` that
+  `restore-pre-update-snapshot` accepts, so create → list → restore is one
+  loop. It captures what is on disk, so an unsaved canvas edit is not in it;
+  that is the point. **It is not the daily snapshot:** that tier writes at
+  most one copy per file per calendar day, every launch takes it, and a
+  mid-session call writes nothing at all — an endpoint onto it would report
+  success for a safety net covering nothing you just did. Retention is shared
+  with `splicecraft update`'s rollback copies (five, oldest pruned first), so
+  the response always reports what the call `pruned`, by id and version, and a
+  call that would take the LAST copy this door did not make answers `409`
+  naming it — `{"force": true}` accepts the loss. `reclaim-disk` runs exactly
+  what every launch runs (compress older backups, enforce the count/byte caps,
+  bound the `lost_entries/` spillover, GC orphaned blobs) and prunes expired
+  daily snapshots on the same retention, reporting `bytes_before` /
+  `bytes_after` / `reclaimed`. It takes **no parameter**, because there is
+  nothing an agent should be able to delete here that a relaunch would not.
+  Restoring a
   settings backup whose active collection, primer library, parts bin or
   project no longer exists answers `409` with nothing changed; unsaved work
   is saved into its own collection before anything is restored, and the
@@ -1553,6 +1584,21 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   answers "unknown setting", which used to say a key did not exist when it
   did — and sent callers looking for another door, which is how a whole-file
   restore became one (see the Backups note above).
+
+  **A setting whose value NAMES something must name something that exists.**
+  `active_enzyme_collection`, `active_protocol_collection`,
+  `active_labware_collection`, `active_grammar` and `babs_model_collection`
+  are now resolved before the write and refused with **404** when nothing
+  matches; an empty value still clears the pointer, because "none selected" is
+  a legitimate state and aiming at nothing is not. This closes a door that the
+  withheld-key message itself described: a `dedicated_endpoint` key is
+  withheld because that endpoint "does the referential checks this door
+  cannot", and `set-setting` applied that reasoning to exactly one key.
+  `set-active-enzyme-collection` refused an unknown collection while
+  `set-setting` took the same name with a `200`. It was not inert — a pointer
+  at a missing enzyme collection reads as *no* collection, and no collection
+  means **scan the full master catalog**, so a carefully narrowed collection
+  silently became the widest possible answer, presented as the user's.
 
   Agent-writable coverage includes the full **BABS** configuration
   (`babs_model`, `babs_agent_model`, `babs_agent_protocol` `auto|native|json`,
@@ -1656,8 +1702,70 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   A profile moves the Tm ONLY: hairpins and dimers are always judged in PCR
   buffer, because every tube has Mg2+ in it. `list-tm-profiles` returns both
   with their conditions.
-- **Utility** — check-primer-duplicates, capture-snapshot.
-- **OT-2 / Opentrons** (liquid-handler control) — `ot2-compile` turns a
+- **Utility** — check-primer-duplicates, capture-snapshot, cite.
+  `cite` gives the APA reference, the BibTeX entry and the Zenodo concept
+  DOI for the version that is actually running — `splicecraft --citation`
+  was a CLI flag with no endpoint beside it, so an agent writing a methods
+  section had to invent the citation.
+- **capture-features** is the only way into the user's feature library
+  besides `import-feature-preset`. `add-feature` / `add-features` annotate
+  the LOADED RECORD and write nothing to the library, which is easy to
+  confuse because the library is what `list-feature-library` lists. It
+  takes `names` / `types` filters and captures from the loaded record, like
+  every other feature write; each captured feature stores its own 5'→3' DNA, so
+  a reverse-strand feature stores the revcomp and a spliced or
+  origin-spanning gene is assembled in traversal order rather than
+  cyclically rotated. Re-capturing replaces the entry with the same
+  `(name, feature_type)`; a requested name that is not on the molecule is a
+  404 and writes nothing.
+- **fetch-protein** loads a protein record by accession. `fetch` is
+  nucleotide-only, so a `genbank-search {db: "protein"}` hit had nowhere to
+  go while `blast` and `hmmscan` both take protein queries. Egress-gated
+  behind `allow_online_lookups` like the other NCBI lookups, and read-only:
+  it returns the amino-acid sequence and loads nothing onto the canvas.
+- **save-cassette** files an assembled cassette as a linear library entry —
+  `assemble-expression-cassette` returned an analysis with no way to keep it.
+  It takes that endpoint's own payload plus `{name, collection?, notes?,
+  force?}` and **re-runs the assembler**: the caller does not supply the
+  sequence, because a caller-built cassette is a caller-built verdict about
+  frame and motif hygiene and this is the surface that files it permanently.
+  Every layout element lands as a typed INSDC feature (`promoter`, `5'UTR`,
+  `intron`, `sig_peptide`, `CDS`, `terminator`) plus one `CDS` spanning the
+  whole ORF. It **refuses a frameshifted ORF with 422 unless `force: true`**,
+  naming the element — with `scrub_motifs: false` the assembler returns
+  `ok: true` on an out-of-frame construct, and filing that without a word is
+  a broken protein in the library. `dry_run: true` is a 400 here.
+- **`load-file` and `fetch` now return `repair_note`.** A GenBank file the
+  reader had to repair says so to the agent, not only in the GUI's File > Open
+  toast: a feature whose location could not be read and was left out, or one
+  kept across the origin of a molecule the file calls linear. The record you
+  got is then not the file on disk. `repair_note` is `null` on a clean read and
+  never absent, so "no note" cannot be confused with "this endpoint does not
+  say"; `repairs` carries the raw counts and includes harmless layout fixes, so
+  a non-empty `repairs` beside a `null` note means nothing was lost.
+- **eval-rna-structure** scores a secondary structure you already have
+  under the same model `fold-rna` uses, so the two `dg` values are directly
+  comparable. It evaluates what it is given — a non-MFE structure scores
+  worse, which is the point — and is not a check that yours is the most
+  stable one.
+- **OT-2 / Opentrons** (liquid-handler control) — `ot2-discover` answers
+  *where is the robot*, which every other `ot2-*` endpoint needs and none used
+  to provide: because the `ot2_host` setting is withheld from the agent
+  allowlist, an agent on an unconfigured machine could neither find the robot
+  nor be told where it was. It merges mDNS responders, a bounded sweep of this
+  machine's own `/24` (USB link-local included) and the persisted host, then
+  confirms each candidate with a real `GET /health` carrying an Opentrons
+  version signature, so a stray service on :31950 is never listed as a robot.
+  Alongside the robots it returns `probed`, the number of addresses actually
+  contacted — an empty list means "nothing answered on those addresses", never
+  "this network has no OT-2". It deliberately takes **no** caller-supplied host
+  list (discovery exempts the user's own persisted host from the LAN-address
+  filter, so accepting one would be a probe an agent could aim off-LAN); to
+  contact one specific robot pass `host` to `ot2-status`, which applies the
+  full address gate. `ot2-deck-map` renders a plan's deck — slots 1-11 plus the
+  fixed trash — as a text grid, offline and without a robot; it is not
+  `ot2-plate-map`, which maps a plasmid collection onto one labware's wells.
+  `ot2-compile` turns a
   plate-transfer plan (a pipette, labware on deck slots, and `from → to` well
   transfers with µL volumes) into an Opentrons Protocol API v2 `.py` text,
   validating it against a built-in deck catalog first (friendly labware aliases
@@ -1735,6 +1843,28 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   → `{map: {well: {id, name}}, wells, n, overflow}`. Feed the result into
   `ot2-normalize` / `ot2-compile` to cherry-pick or replate a collection by
   identity.
+- **OT-2 cherry-pick** — `ot2-cherrypick` builds the equal-volume cherry-pick /
+  replate steps: pull named plasmids off a plated collection into a fresh
+  plate. `{"src", "dst", "volume", "collection", "labware", "pick": [names or
+  ids]}`, or bare `{"wells": [...]}` for coordinates; `{"dst_wells"}` or
+  `{"dst_labware"}` names the destinations. It resolves names through the SAME
+  row-major mapping `ot2-plate-map` reports, so the two doors cannot disagree
+  about which well a plasmid is in — the reason this is not just a transfer
+  list you could write yourself. A `pick` that names nothing on the plate is a
+  `404` naming it, and more picks than destination wells is a `422` naming
+  both counts (`allow_partial: true` turns that into a reported `unplaced`
+  list) — the underlying step builder drops the overflow silently, so the door
+  refuses rather than half-run. One labware for both ends follows
+  `ot2-normalize`'s rule: allowed only with explicit `dst_wells`, none of
+  which may be a well the run also reads. A repeated destination well is a
+  `422` naming it: the source side de-duplicates a plasmid asked for twice,
+  but a repeat on the destination side would pool two different plasmids into
+  one well and make the destination map — the thing this endpoint produces —
+  wrong. `overflow` reports plasmids past the source plate's capacity, the
+  same figure `ot2-plate-map` gives. An unknown `new_tip` spelling is a `400`
+  rather than a silent substitution: the normalizer would replace it with the
+  plan default, leaving the returned `steps` naming a tip policy the robot
+  will not run (`ot2-normalize` refuses it on the same grounds).
 - **OT-2 calibration + safe motion** — `ot2-calibration` reports deck +
   per-pipette-offset + tip-length calibration with a `ready` verdict and a
   `needs_calibration` list (calibrate those in the Opentrons App). `ot2-home` (a

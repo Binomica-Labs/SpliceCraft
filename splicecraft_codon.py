@@ -544,6 +544,39 @@ def _parse_codon_tsv(text: str) -> dict:
     return raw
 
 
+def _codon_table_missing_aas(raw: dict,
+                             *, genetic_code: "dict | None" = None
+                             ) -> "list[str]":
+    """The amino acids `raw` cannot encode AT ALL — every one of whose
+    synonymous codons is absent from the table. Sorted, single-letter,
+    stops excluded.
+
+    This is exactly the condition `_codon_optimize` raises on:
+    ``aa_codons.get(aa, [])`` is empty only when a residue has no codon
+    left, and the raise then happens ONLY for a protein that contains
+    that residue. So a table missing Met stores cleanly, optimizes a
+    Met-free peptide fine, and fails on every real protein — with an
+    error naming the amino acid rather than the table it came from.
+    That unpredictable-at-design-time shape is why the Kazusa and
+    genome-built paths already refuse a table under 64 codons
+    (audit-5 domesticator M1, 2026-05-27); the pasted-TSV paths took
+    arbitrary text and did not ([INV-257], 2026-12-29).
+
+    A table merely missing a REDUNDANT rare codon is not a problem and
+    is not reported: ATA can go as long as ATT or ATC remains for Ile.
+    Met and Trp have a single codon each, so for those two any omission
+    is total — which is also why counting codons (``< 64``) is the wrong
+    test for a pasted export that legitimately omits zero-count rows.
+    """
+    gc = genetic_code if genetic_code is not None else _CODON_GENETIC_CODE
+    if not isinstance(raw, dict):
+        return []
+    present = {gc.get(str(codon).upper().replace("U", "T"))
+               for codon in raw}
+    return sorted({aa for aa in gc.values()
+                   if aa != "*" and aa not in present})
+
+
 def _codon_name_parts(name: str) -> tuple[str, str]:
     """Return (genus, species) as lowercased tokens from an entry name.
 

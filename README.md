@@ -194,7 +194,10 @@ His tag is two keystrokes away; an inserted preset carries its GenBank
 accession into the annotation. **Protein** fills
 codons in from your chosen table as you type, with a built-in motif library
 (His6, FLAG, HA, TEV, P2A, NLS, +30) and a tabbed codon-table manager that
-builds tables from an NCBI genome, a local CDS file, Kazusa, or TSV. Three
+builds tables from an NCBI genome, a local CDS file, Kazusa, or TSV. A pasted
+table that leaves some amino acid with no codon at all is turned away where
+you paste it, naming the residue: optimization would otherwise only fail later,
+on the first protein that happened to contain it. Three
 tables ship — E. coli K12 and both *Nicotiana* — and a plant design is also
 screened with the trained splice matrix, not just the `GTRAG` consensus the
 matrix outscores. That screen tells you how hard it looked: its cutoffs sit at
@@ -533,8 +536,35 @@ back the final chain hash on the way out — the ledger is erased with everythin
 else, because a clean slate with exceptions is not one. `get-settings` likewise
 now reports the settings an agent may **not** write, with the reason
 (credential, network gate, retargeting, dedicated endpoint, or internal) — for
-a credential it reports only whether one is configured, never its value.
-`--agent --read-only` attaches **alongside a running GUI** — every read answers,
+a credential it reports only whether one is configured, never its value. A
+setting that *names* something — your active enzyme, protocol or labware
+collection, your grammar — is now checked against what exists before it is
+written, and refused if it would point at nothing; clearing it is still fine.
+Pointing the active enzyme collection at a name with a typo used to be
+accepted, and a collection that isn't found reads as no collection at all,
+which means every restriction scan quietly widens to the full catalog while
+still looking like your curated list.
+`capture-features` pulls a plasmid's annotations into your feature library so
+you can re-annotate them onto other constructs — the agent API could add
+features to the open record but had no way to put one in the library.
+`fetch-protein` loads a protein record by accession, which a protein search
+hit previously had no way to follow up on. `cite` hands back the APA
+reference, BibTeX entry and DOI for the version you are running, and
+`eval-rna-structure` scores a structure you already have on the same scale
+`fold-rna` reports. `save-cassette` files an assembled expression cassette
+into the library with every element as a properly typed feature, and refuses
+a frameshifted one unless you insist. And a GenBank file the reader had to
+repair now says so through the API as well as in the app, so an agent is told
+when the record it loaded is not quite the file on disk. `snapshot-data` takes
+a complete, restorable copy of your data on demand — before a batch of changes,
+rather than only at launch — and hands back the id that restores it, while
+`reclaim-disk` reclaims the space the backup safety nets have built up, doing
+only what a relaunch would already do. Both say what they removed: a recovery
+copy that silently stopped existing is the one thing worse than not having
+taken it. A cherry-pick for the OT-2 can now be asked for by plasmid name
+rather than by well, and a codon-usage table can be pasted in as the table you
+exported, counts per thousand and all, instead of being retyped as whole
+numbers. `--agent --read-only` attaches **alongside a running GUI** — every read answers,
 every write returns 409 naming the process holding the lock, and nothing on
 disk changes (`status` reports `read_only` and that PID, so a UI can grey out
 its writing half with the reason attached instead of discovering it on a
@@ -544,7 +574,16 @@ read-only session can answer about what it is browsing without loading it onto
 a canvas the GUI owns (`docs/agent-api.md` lists every one of them — a count
 here only goes stale). A read handed some *other* spelling of which molecule —
 `name`, `id`, `sequence`, `plasmid`, `collection` — refuses with a `400`
-naming the key rather than quietly answering about the canvas instead. `--workbench-dir ./ui` *also* serves a browser UI
+naming the key rather than quietly answering about the canvas instead. `ot2-discover` answers *where is the robot*: it sweeps your own network (USB
+link-local included), confirms each candidate with a real health check carrying
+an Opentrons signature, and reports how many addresses it contacted alongside
+what it found — so an empty answer reads as "nothing replied on these
+addresses", never as "you have no robot". Every other `ot2-*` call needs an
+address, and the saved one is not a setting an agent may read, so without this
+an agent on a fresh machine could neither find the robot nor be told where it
+was. It takes no address list of its own, by design; to reach one specific
+robot you name it to `ot2-status`. `ot2-deck-map` draws a planned deck as text
+without a robot attached. `--workbench-dir ./ui` *also* serves a browser UI
 from the API's own origin, so a front-end needs neither CORS nor a
 hand-copied token — it arrives as `window.SPLICECRAFT = {token, version,
 data_dir}`, and the bundle may serve molecular coordinates (`.pdb`, `.cif`,

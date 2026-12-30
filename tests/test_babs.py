@@ -1792,14 +1792,47 @@ class TestBabsAgentRobustness:
 
     # — the endpoint catalogue —
     def test_unfiltered_catalogue_is_complete_and_fits_the_result_budget(self):
-        text = sc._babs_tool_result_text(sc._babs_list_endpoints({}))
+        """The catalogue has its OWN budget (`[INV-256]`) because its
+        completeness is the contract, not a convenience. Measured against that
+        budget, not the general one — and `test_the_loop_gives_the_catalogue_
+        its_own_budget` is what stops this becoming a test of a budget the real
+        path never passes."""
+        text = sc._babs_tool_result_text(
+            sc._babs_list_endpoints({}), sc._BABS_CATALOG_RESULT_MAX_CHARS)
         assert "_truncated" not in text, (
-            "the full catalogue no longer fits the tool-result budget — the model "
-            "would see only part of it; make the listing more compact")
+            "the full catalogue no longer fits even its own budget — the model "
+            "would see only part of it. Raise "
+            "`_BABS_CATALOG_RESULT_MAX_CHARS` deliberately, or make the "
+            "listing more compact; do NOT let it truncate")
         listed = json.loads(text)["endpoints"].split()
         assert {n.rstrip("*") for n in listed} == set(sc._AGENT_HANDLERS)
         for n in listed:
             assert n.endswith("*") == sc._AGENT_HANDLERS[n.rstrip("*")][1], n
+
+    def test_the_loop_gives_the_catalogue_its_own_budget(self):
+        """A per-tool budget only exists if the chat loop reads it. Asserted at
+        the source, because the loop needs a live Ollama to run: the previous
+        shape called `_babs_tool_result_text(result)` bare, so a budget nobody
+        passes would have let the test above pass while the model still saw a
+        truncated catalogue."""
+        import inspect
+        src = inspect.getsource(sc.BabsScreen)
+        assert "_BABS_TOOL_RESULT_BUDGETS.get(" in src, (
+            "the chat loop must look the per-tool budget up, not take the "
+            "module default for every result")
+        assert sc._BABS_TOOL_RESULT_BUDGETS[
+            "splicecraft_list_endpoints"] == sc._BABS_CATALOG_RESULT_MAX_CHARS
+
+    def test_only_the_catalogue_gets_a_raised_budget(self):
+        """The exception is scoped. Every other result keeps the tight budget,
+        where structural shrinking IS the right answer."""
+        assert set(sc._BABS_TOOL_RESULT_BUDGETS) == {
+            "splicecraft_list_endpoints"}, (
+            "a second entry here needs its own reason: a loose ceiling on a "
+            "result that can be asked for in pieces is just a bigger context "
+            "bill every turn")
+        assert sc._babs_tool_result_text(list(range(5000))).startswith(
+            '{"_truncated"'), "the general budget must still shrink a big list"
 
     def test_filter_searches_docstrings_and_reports_the_true_count(self):
         # 'melting temperature' is in check-primer's docstring, not its name.

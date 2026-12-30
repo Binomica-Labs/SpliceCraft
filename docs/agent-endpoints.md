@@ -31,11 +31,13 @@ Regenerate with `python3 scripts/gen_agent_endpoint_index.py`.
 | `blast-online` | R | Remote NCBI BLAST via the public URL API. Body: `{query, program?, database?, max_hits?}`. |
 | `bulk-export-collection` | W | Write every plasmid in `collection` to `dir` as files of `format`. Body: `{collection, format, dir}`. `format` ∈ {"genbank", "embl", "fasta",… |
 | `bulk-import-folder` | W | Import every `.dna` / `.gb` / `.gbk` / `.genbank` file in a folder into a target collection. Body: `{folder, collection, recursive?}`. Only the… |
+| `capture-features` | W | Capture a plasmid's annotated features INTO the user's feature library, so they can be re-annotated onto other constructs. `[INV-254]`. |
 | `capture-snapshot` | W | Write a Markdown UI snapshot (same content as Alt+D) and return the file path. Useful for an agent assembling a bug report: snapshot first, then… |
 | `check-acceptor-vector` | R | Is this plasmid a well-formed ACCEPTOR vector for a cloning grammar? Body: `{grammar?="gb_l0", enzymes?: [str], entry?, collection?}`. |
 | `check-primer` | R | Check ONE primer against a template: melting temp, GC%, and every 3'-anchored binding site (both strands, wrap-aware on a circular template).… |
 | `check-primer-duplicates` | R | Scan the primer library for duplicate sequences. Returns a list of groups where multiple entries share the same canonical primer sequence — useful… |
 | `check-primer-pair` | R | Check one PCR primer PAIR as a whole: the Tm of each annealing arm and their difference, the secondary structures Primer3 screens for (hairpin,… |
+| `cite` | R | How to cite the version that is actually running — the agent-side counterpart of `splicecraft --citation`, which was a CLI flag with no endpoint… |
 | `classify-part` | R | Classify a candidate part by digest-overhang matching, without persisting. Body: `{sequence, circular?: bool = true, features?: list}` — same… |
 | `clear-entry-vectors-for-grammar` | W | Drop every entry-vector binding for one grammar id. Body: `{grammar_id: str}`. Used by grammar-delete flows; agents rarely need this directly but… |
 | `cofold-rna` | R | Bound-state heterodimer ΔG of two strands. Body: `{seq_a, seq_b}`. Returns `{ok, dg}` — the free energy (kcal/mol) of strand B bound to strand A… |
@@ -97,6 +99,7 @@ Regenerate with `python3 scripts/gen_agent_endpoint_index.py`.
 | `download-plasmidsaurus` | W | Download a Plasmidsaurus item's `results` zip by item code and import every .gbk sample into the library. Body: `{item_code, [kind]}`. |
 | `duplicate-experiment` | W | Copy a notebook entry under a fresh id — "start from the write-up I already have". Body: `{id: str, title?: str}`. |
 | `edit-residue` | W | Change one residue of an annotated CDS ON THE PLASMID. |
+| `eval-rna-structure` | R | Free energy of a GIVEN secondary structure on a sequence — the third of the trio with `fold-rna` (find the MFE structure) and `cofold-rna` (fold… |
 | `experiment-backlinks` | R | Which notebook entries reference an object — the reverse of the `@plasmid` / `!action` / `&gel` body tags. Body: `{ref: str \| list[str], kind?:… |
 | `experiment-step-template` | R | A heading-per-step skeleton for the named bench actions. Body: `{actions: list[str], heading?: str}`. |
 | `export-commercialsaas` | W | Write the current record to `path` as CommercialSaaS `.dna`. Body: `{path}`. Requires the loaded record to be in the active library (`.dna` writer… |
@@ -111,6 +114,7 @@ Regenerate with `python3 scripts/gen_agent_endpoint_index.py`.
 | `export-region` | R | Extract an arbitrary region as FASTA, GenBank or protein (issue #29). Body: `{start, end, kind?: "nt"\|"protein"\|"genbank", name?, entry?,… |
 | `features` | R | List features on the loaded record (idx, label, type, start, end, strand). |
 | `fetch` | W | Fetch a GenBank record from NCBI by accession and load it into the canvas. Body: `{accession, force?}`. |
+| `fetch-protein` | R | Fetch a PROTEIN record from NCBI by accession (`db=protein`). Body: `{accession}`. `[INV-254]`. |
 | `find-feature` | R | Find features on the LOADED plasmid by NAME — forgiving of case, spacing, hyphens and Greek letters (`lacZ alpha` finds `LacZ-α`), best match… |
 | `find-orfs` | R | Six-frame ORF scan over the loaded record. Body: `{min_aa?: int, include_alt_starts?: bool, entry?, collection?}`. `entry` scans a library entry… |
 | `find-sequence` | R | Locate a DNA subsequence / IUPAC motif on the loaded record. Body: `{query, both_strands?, max_hits?}`. |
@@ -122,8 +126,10 @@ Regenerate with `python3 scripts/gen_agent_endpoint_index.py`.
 | `get-active-enzyme-collection` | R | Return the currently active enzyme collection name (or `None` if no collection is active — the scanner then uses the full catalog). |
 | `get-active-experiment-project` | R | Return the active experiment-project name (or `None`). Counterpart to `set-active-experiment-project`. |
 | `get-active-hmm-database` | R | Return the active HMM database id (empty string if unset). Counterpart to `set-active-hmm-database`. |
+| `get-active-labware-collection` | R | Return the active labware-collection name (`""` when none is selected). Custom labware definitions are grouped by it. |
 | `get-active-parts-bin` | R | Return the active parts-bin name (or `None`). Counterpart to `set-active-parts-bin`. |
 | `get-active-primer-collection` | R | Return the active primer collection name (or `None`). Counterpart to `set-active-primer-collection`. |
+| `get-active-protocol-collection` | R | Return the active protocol-collection name (`""` when none is selected). The AUTOLAB workbench saves and lists protocols against it. |
 | `get-custom-enzyme` | R | Return a single custom enzyme by `name`. Body: `{name}`. |
 | `get-custom-labware` | R | The Opentrons `definition` for a custom labware. Body: `{name}`. Reference it from a plan's labware entry as `{"labware": name, "slot": N,… |
 | `get-entry-vector` | R | Return the entry vector for a grammar. Body: `{grammar_id}`. Includes the full `gb_text` in the response so the agent can parse + render it… |
@@ -143,7 +149,7 @@ Regenerate with `python3 scripts/gen_agent_endpoint_index.py`.
 | `get-protein-collection` | R | One protein collection's full contents. Body: `{name}`. |
 | `get-protocol` | R | The saved `plan` for a protocol. Body: `{name}`. The plan is compile-able by `ot2-compile` / `ot2-run`. |
 | `get-sequence` | R | Return DNA from `[start, end)`. Body: `{start, end, bottom?, entry?, collection?}`. `bottom: true` returns the reverse-complement (5'→3' on the… |
-| `get-settings` | R | Return every allowlisted user-toggle setting with its current value, default, and validator hint. Useful for an agent that wants to inspect which… |
+| `get-settings` | R | Return every allowlisted user-toggle setting with its current value and default, PLUS the keys that exist and are deliberately not writable… |
 | `gibson-assemble` | W | Run a Gibson simulation AND save the product to the library. Body extends `simulate-gibson` with: |
 | `golden-gate-assemble` | W | Run a Golden Gate / MoClo (Type IIS) assembly AND save the product to the library — the Type IIS counterpart to `gibson-assemble`. Body extends… |
 | `guide-cloning-oligos` | R | The annealed oligo pair that clones a spacer into a Type IIS guide vector. Body: `{guide: str, overhang_top?, overhang_bottom?, add_g?: bool}`. |
@@ -160,8 +166,8 @@ Regenerate with `python3 scripts/gen_agent_endpoint_index.py`.
 | `learn-results` | R | What a Background Learning session has KEPT so far. Body: `{slug, limit?}`. Per-paper records (title, url, relevance_score, hop) sorted by score,… |
 | `learn-start` | W | Launch a Background Learning session: grow Babs' corpus about a TOPIC via a focused, drift-resistant crawl of open-access databases. Body:… |
 | `learn-status` | R | Progress of a Background Learning session. Body: `{slug}`. Returns the live counters (kept / fetched / dropped / frontier / status / drift),… |
-| `ledger-tail` | R | Return the most recent provenance entries, oldest first within the window. Body: `{limit}` (default 50, max 1000). Read-only by design — there is… |
-| `ledger-verify` | R | Recompute the provenance ledger's hash chain and report whether it is intact. Records order and integrity only; timestamps are this machine's own… |
+| `ledger-tail` | R | Return the most recent provenance entries, oldest first within the window. Body: `{limit}` (default 50, max 1000). |
+| `ledger-verify` | R | Recompute the provenance ledger's hash chain and report whether it is intact. Body: none. |
 | `lint-synthesis` | R | Synthesis / assembly-readiness pre-flight for a construct — the "is it safe to order + assemble?" check. Body: `{sequence \| id \| name,… |
 | `list-alignments` | R | Every sequencing alignment STORED on a library plasmid. Body: `{id\|name}`. |
 | `list-assembly-strategies` | R | The assembly chemistries `plan-chromosome-segments` can plan for, with the overlap sizes each one actually needs. Body: `{}`. |
@@ -218,7 +224,10 @@ Regenerate with `python3 scripts/gen_agent_endpoint_index.py`.
 | `optimize-protein` | R | Codon-optimize a 1-letter AA sequence to DNA using a codon table from the registry. Body: `{protein, table?, stops?, transl_table?, mode?,… |
 | `ot2-analyze` | R | Compile (if given a plan) and analyse a protocol on the robot itself — the robot's built-in simulate. Catches deck / labware / tip errors a run… |
 | `ot2-calibration` | R | OT-2 calibration status — deck calibration + per-pipette offset calibration + tip-length calibrations. Body: `{host}`. Returns the `calibration`… |
+| `ot2-cherrypick` | R | Build the equal-volume cherry-pick / replate steps — pull named plasmids off a plated collection into a fresh plate. Pure compute; no robot… |
 | `ot2-compile` | R | Compile a plate-transfer plan into an Opentrons OT-2 protocol (offline — no robot needed). Validates the plan against the built-in deck catalog first. |
+| `ot2-deck-map` | R | Render a transfer plan's DECK as a text grid — slots 1-11 plus the fixed trash in 12 — showing which labware sits in each slot. Offline and pure:… |
+| `ot2-discover` | R | Find OT-2 robots reachable from this machine — "where is the robot", which every other `ot2-*` endpoint needs a host for and none could answer.… |
 | `ot2-disengage` | W | De-energise the OT-2 gantry motors so the carriage can be moved by hand and no motor holds torque — a zero-descent power-down (homes nothing; no… |
 | `ot2-home` | W | Home the OT-2 gantry (all axes to their reference). Safe motion — no plunger, no labware descent. Body: `{host}`. A `write` endpoint (bearer… |
 | `ot2-lights` | W | Toggle the OT-2 rail (status) lights — a zero-motion control, handy to blink / identify the robot, confirm you're talking to the right one, or… |
@@ -241,6 +250,7 @@ Regenerate with `python3 scripts/gen_agent_endpoint_index.py`.
 | `read-trace` | R | Base-call a Sanger `.ab1` / `.abi` trace and return its sequence WITH per-base Phred quality. Body: `{path, trim?: bool}`. |
 | `read-url` | R | Open ONE web page and return its readable text (HTML → text; NO JavaScript). Body: `{url, max_chars?}`. |
 | `recall-knowledge` | R | Recall passages from Babs' knowledge corpus (papers, protocols and curated reference data) for a question. Body: `{query, max_passages?, packs?,… |
+| `reclaim-disk` | W | Reclaim the disk the safety nets have accumulated. Body: `{}`. |
 | `recover-history-from-dna` | W | Restore construction history to plasmids whose saved `.dna` original documents more of their build than the library currently holds. Body:… |
 | `recover-qualifiers-from-dna` | W | Put back the qualifier VALUES SpliceCraft's `.dna` import used to drop — flags (`/pseudo`, `/ribosomal_slippage`, `/trans_splicing`, …), ranges… |
 | `redo` | W | Redo the last undone canvas mutation — the agent counterpart to Ctrl+Y. Body: `{}`. Returns `{ok, redone, redo_remaining, undo_available,… |
@@ -261,6 +271,7 @@ Regenerate with `python3 scripts/gen_agent_endpoint_index.py`.
 | `reverse-complement` | W | Reverse-complement the WHOLE loaded record in place — the agent counterpart to Alt+Shift+R. Body: `{}`. |
 | `save` | W | Save the current record to its source file (if any) and library. |
 | `save-amplicon` | W | Save an in-silico PCR amplicon as a LINEAR library entry — the write twin of `simulate-pcr`, whose docstring used to send callers to the GUI… |
+| `save-cassette` | W | Save an assembled expression cassette as a LINEAR library entry — the write twin of `assemble-expression-cassette`, which until `[INV-254]`… |
 | `save-custom-labware` | W | Save (or overwrite) a custom labware. Body: `{name, definition, collection?}` — `definition` is an Opentrons labware-definition object with a… |
 | `save-protein` | W | File a protein into a collection — the side door to the Operon tab's "paste a protein" / "from feature" / "fetch by accession" buttons. Body:… |
 | `save-protocol` | W | Save (or overwrite) a protocol. Body: `{name, plan, collection?}`. `plan` is a compile-able plan (see `ot2-compile`) — it is validated before… |
@@ -281,8 +292,10 @@ Regenerate with `python3 scripts/gen_agent_endpoint_index.py`.
 | `set-active-enzyme-collection` | W | Set or clear the active enzyme collection pointer. Body: `{name: str \| null}` — `null` clears the pointer. Refuses names that don't resolve to an… |
 | `set-active-experiment-project` | W | Switch the active experiment project. Body: `{name: str}`. Mirrors the GUI flow (invariant #43 + sweep #9): updates the active-pointer, forces a… |
 | `set-active-hmm-database` | W | Pick the active HMM database. Body: `{id}` (one of `list-hmm-databases`). Persists the `hmm_db_active_id` setting. |
+| `set-active-labware-collection` | W | Set or clear the active labware collection. Body: `{name: str \| null}` — `null` clears the pointer. Refuses a name that does not resolve to an… |
 | `set-active-parts-bin` | W | Switch the active parts bin. Body: `{name}` (one of `list-parts-bins`). The named bin in `parts_bin_collections.json` is the source of truth; its… |
 | `set-active-primer-collection` | W | Switch the active primer collection AND re-point the live `primers.json` mirror at it. Body: `{name}` where `name` is one of the collections from… |
+| `set-active-protocol-collection` | W | Set or clear the active protocol collection. Body: `{name: str \| null}` — `null` clears the pointer. Refuses a name that does not resolve to an… |
 | `set-entry-vector` | W | Set or clear a grammar's entry vector. Body to set: `{grammar_id, name, gb_text, source?}`; body to clear: `{grammar_id, clear: true}`. `gb_text`… |
 | `set-feature-color` | W | Set or clear the render colour for a feature type. Body: `{feature_type, color}` — `color` is a hex string (`#1f77b4` or the short `#abc` form).… |
 | `set-origin` | W | Re-originate the loaded CIRCULAR record so a chosen base becomes base 1 — the agent counterpart to Alt+Shift+O. Body: `{bp? , feature? ,… |
@@ -296,6 +309,7 @@ Regenerate with `python3 scripts/gen_agent_endpoint_index.py`.
 | `simulate-infusion` | R | Simulate an In-Fusion join of a linearized vector + tailed amplicon (issue #18). Body: `{vector, amplicon, homology_bp?: int = 15}`. |
 | `simulate-pcr` | R | Run an in-silico PCR. Body: `{template_seq, fwd_primer, rev_primer, circular?: bool = true, max_amplicon?: int = 20000}`. Natural-guess aliases… |
 | `simulate-traditional-cloning` | R | Dry-run a traditional restriction-cloning reaction: digest a vector and an insert with the chosen enzymes, then ligate. Body: `{vector_seq,… |
+| `snapshot-data` | W | Take a complete, restorable snapshot of the user's data RIGHT NOW — the thing to call before a risky batch. Body: `{force?: bool}`. |
 | `span-contains` | R | Circular-aware containment: does a span contain a base or another span, on a molecule where either may cross the origin? |
 | `splice-model` | R | The calibration behind every cryptic-splice number this API reports. |
 | `status` | R | Current session state: loaded record, dirty flag, source path. |
@@ -318,5 +332,5 @@ Regenerate with `python3 scripts/gen_agent_endpoint_index.py`.
 | `update-primer` | W | Edit a `primer_bind` FEATURE on the loaded record — its label / sequence / strand / notes. |
 | `update-stored-primer` | W | Edit a primer STORED IN THE LIBRARY — rename it, move it through its order status, or flag it for the order cart. Body: `{sequence \| name \| id,… |
 | `verify-against-reads` | R | Verify a designed construct against sequencing reads — the "I built X, I got reads back, do they match?" check. Body: `{reference \| reference_id \|… |
-| `web-search` | R | General web search. Body: `{query, max_hits?}`. Provider: self-hosted SearXNG, else Brave, else keyless DuckDuckGo; `provider` names it. |
+| `web-search` | R | General web search. Body: `{query, max_hits?}`. |
 | `wikipedia-search` | R | Search Wikipedia for encyclopedic background. Body: `{query, max_hits?}`. |

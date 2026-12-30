@@ -68,11 +68,21 @@ _ROUTING_MACHINERY = (
 # "where" for a dropped key to change. Shrinking this list is progress;
 # GROWING it means a new endpoint lost its guard, which is what this pins.
 UNGUARDABLE = frozenset({
-    "assemble-expression-cassette",
+    # `assemble-expression-cassette` left this list on 2026-12-28
+    # ([INV-254]): the walk now resolves `for key in _CASSETTE_ELEMENTS:`
+    # against module globals, so it and `save-cassette` — which calls it,
+    # and which chooses the collection it writes to — are both analysable.
     "initiation-model",
     "list-cis-elements",
     "ot2-analyze",
     "ot2-compile",
+    # `ot2-deck-map` ([INV-253]) joins its five siblings here for the one
+    # reason they are all here: `_agent_ot2_plan(payload)` returns the payload
+    # ITSELF when there is no `plan` key, because a plan's fields may be sent
+    # at the top level — so any key can be a plan field and no walk can say
+    # otherwise. It renders a deck from the plan it is handed and chooses no
+    # molecule, so there is no "where" for a dropped key to change.
+    "ot2-deck-map",
     "ot2-normalize",
     "ot2-position-check",
     "ot2-run",
@@ -291,3 +301,108 @@ def test_the_walk_still_gives_up_when_it_must(fn):
     """Fail-open on anything not provably constant. A narrower answer than the
     truth is the one outcome that would refuse a real caller's key."""
     assert _sa._agent_payload_keys(fn) is None
+
+
+# ── the module-level loop-constant rule ([INV-254]) ──────────────────────────
+
+def test_a_module_level_constant_loop_resolves():
+    """`for key in _CASSETTE_ELEMENTS:` is as constant as an inline literal.
+
+    Counting only the literal form left `assemble-expression-cassette`
+    unknown, and that propagated: `save-cassette` CALLS it, so it inherited
+    the blind spot while choosing the collection it writes to — a write with
+    no routing-key guard at all.
+    """
+    import splicecraft_cassette as cas
+    keys = _sa._agent_payload_keys(
+        sc._state._AGENT_HANDLERS["assemble-expression-cassette"][0])
+    assert keys is not None, (
+        "the module-level loop-constant rule has stopped resolving")
+    # Every element name the constant holds must be in the accepted set.
+    assert set(cas._CASSETTE_ELEMENTS) <= keys, (
+        f"resolved, but missing {sorted(set(cas._CASSETTE_ELEMENTS) - keys)}")
+
+
+def test_the_rule_only_fires_on_an_all_string_collection():
+    """A computed or mixed collection must stay UNKNOWN rather than be
+    guessed — widening is safe only while every member really is a key."""
+    import ast as _ast
+    src = inspect.getsource(_sa._payload_keys_of)
+    tree = _ast.parse(textwrap.dedent(src))
+    found = any(
+        isinstance(n, _ast.Call)
+        and isinstance(n.func, _ast.Name) and n.func.id == "all"
+        for n in _ast.walk(tree))
+    assert found, (
+        "the all-strings check is what keeps a mixed collection unknown; "
+        "without it the walk would accept a tuple of anything as key names")
+
+
+# ── the keyed-reader rule ([INV-256]) ────────────────────────────────────────
+
+# Imported as a BARE name, the way the handlers call it: the walk reads
+# `up.func` as a Name, so `_sa._ot2_opt_float(...)` is a different shape and
+# stays unknown on the attribute alone.
+from splicecraft_agent import _ot2_opt_float      # noqa: E402
+
+
+def _h_via_keyed_reader(app, payload):
+    """The shape `ot2-cherrypick` uses: an optional-number helper whose
+    SECOND argument is the one key it reads."""
+    _ot2_opt_float(payload, "volume", None)
+    return payload.get("src")
+
+
+def _h_keyed_reader_with_a_computed_key(app, payload):
+    for suffix in ("a", "b"):
+        _ot2_opt_float(payload, "vol_" + suffix, None)
+
+
+def test_a_keyed_reader_resolves_to_the_key_it_is_given():
+    """`_ot2_opt_float(payload, "volume", …)` reads `payload["volume"]` and
+    nothing else, but the walk could only see that by recursing INTO it,
+    where the non-constant `key` made it answer None. That cost
+    `ot2-cherrypick` its routing-key guard though it picks the collection it
+    cherry-picks from."""
+    assert _sa._agent_payload_keys(_h_via_keyed_reader) == frozenset(
+        {"volume", "src"})
+
+
+def test_a_keyed_reader_with_a_non_constant_key_stays_unknown():
+    """Fail-open, same as every other rule: only a constant resolves."""
+    assert _sa._agent_payload_keys(_h_keyed_reader_with_a_computed_key) is None
+
+
+def test_every_keyed_reader_really_reads_only_its_key_argument():
+    """The rule's whole soundness condition. A helper in this set that ALSO
+    read a fixed key of its own would under-report that key, and the
+    dispatcher would refuse a key the handler genuinely consumes."""
+    import ast as _ast
+    for name in sorted(_sa._PAYLOAD_KEYED_READERS):
+        fn = getattr(_sa, name)
+        tree = _ast.parse(textwrap.dedent(inspect.getsource(fn)))
+        fdef = tree.body[0]
+        assert isinstance(fdef, (_ast.FunctionDef, _ast.AsyncFunctionDef))
+        params = [a.arg for a in fdef.args.args]
+        assert len(params) >= 2, (name, params)
+        payload_arg, key_arg = params[0], params[1]
+        for node in _ast.walk(fdef):
+            # Every subscript / `.get(…)` of the payload parameter must be
+            # keyed by the key PARAMETER, never by a literal of its own.
+            target = None
+            if (isinstance(node, _ast.Subscript)
+                    and isinstance(node.value, _ast.Name)
+                    and node.value.id == payload_arg):
+                target = node.slice
+            elif (isinstance(node, _ast.Call)
+                  and isinstance(node.func, _ast.Attribute)
+                  and node.func.attr in ("get", "pop")
+                  and isinstance(node.func.value, _ast.Name)
+                  and node.func.value.id == payload_arg and node.args):
+                target = node.args[0]
+            if target is None:
+                continue
+            assert isinstance(target, _ast.Name) and target.id == key_arg, (
+                f"{name} reads a payload key that is not its `{key_arg}` "
+                f"argument — it cannot be a keyed reader, because the walk "
+                f"would credit it with only the caller's constant")

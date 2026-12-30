@@ -28,7 +28,7 @@ ALL data-only endpoints live here; only the app-coupled handlers stay hub.
 prerequisites. Top layer among the siblings (imports the whole domain stack ≤L3);
 nothing imports it but the hub.
 
-**The split, as of 1.3.29: 217 here, 93 hub-side, 310 registered in total.**
+**The split, as of 1.3.32: 230 here, 94 hub-side, 324 registered in total.**
 Those three numbers were stale for several releases (the docstring said 109 / 26
 and CLAUDE.md said 202 / 82) and this is the first thing an agent reads about
 this file, so they are now pinned by
@@ -49,11 +49,19 @@ from pathlib import Path
 import splicecraft_state as _state
 import splicecraft_opentrons as _ot2
 from splicecraft_dataaccess import (_load_custom_labware, _load_protocol_collections,
-                                    _save_custom_labware, _save_protocol_collections)
+                                    _save_custom_labware, _save_protocol_collections,
+                                    _find_labware_collection, _find_model_collection,
+                                    _find_protocol_collection,
+                                    _extract_feature_entries_from_record,
+                                    _get_active_labware_collection_name,
+                                    _set_active_labware_collection_name,
+                                    _get_active_protocol_collection_name,
+                                    _set_active_protocol_collection_name)
 from splicecraft_backup import (_list_pre_update_snapshots)
-from splicecraft_biology import (_ENZYME_CUT_RANGE, _assemble_operon, _feat_len, _iupac_pattern, _rbs_design, _rbs_strength, _rc, _rna_cofold, _rna_fold, _seq_len, _span_full_lap_len, _span_in_span)
+from splicecraft_biology import (_ENZYME_CUT_RANGE, _RNA_FOLD_MAX_LEN, _assemble_operon, _feat_len, _iupac_pattern, _rbs_design, _rbs_strength, _rc, _rna_cofold, _rna_eval_structure, _rna_fold, _seq_len, _span_full_lap_len, _span_in_span)
 from splicecraft_cloning import (_cloned_plasmid_regenerated_sites, _GIBSON_ASSEMBLY_MIN_FLOOR, _GIBSON_MAX_OVERLAP_BP, _GIBSON_MIN_OVERLAP_BP, _acceptor_vector_features, _excise_fragment_pair, _excise_pcr_insert, _scrub_gb_design, _simulate_gibson_assembly, _simulate_golden_gate, _simulate_traditional_cloning_multi, _enzyme_is_type_iis)
-from splicecraft_codon import (_CODON_RAMP_CODONS,
+from splicecraft_codon import (_CODON_RAMP_CODONS, _CODON_TSV_MAX_CHARS,
+    _parse_codon_tsv, _codon_table_missing_aas,
     _codon_validate_external_sites, _CODON_RARE_W, _codon_relative_adaptiveness, _CODON_GC3_HIGH, _CODON_GC3_LOW, _CODON_GC3_MIN_CODONS, _CODON_GC_WINDOW_DEFAULT, _CODON_GENETIC_CODE, _CODON_MODES, _CODON_REPEAT_RUN_DEFAULT, _CODON_SCRUB_MAX_CODONS, _codon_ambiguous_stops, _codon_cai, _codon_diversify, _codon_table_for, _codon_fetch_kazusa, _codon_fix_gc_window, _codon_fix_sites, _codon_fix_splice_sites, _CODON_SPLICE_MAX_REPORT, _codon_gc, _codon_gc3, _codon_gc_window_range, _codon_hazard_motifs, _codon_kmer_set, _codon_optimize, _codon_shared_runs, _codon_tables_add, _file_build_codon_table, _genome_build_codon_table)
 from splicecraft_splice import (_SPLICE_PAIR_FLOOR, _splice_model_summary,
                                _splice_pair_risk, _splice_scan,
@@ -85,13 +93,14 @@ from splicecraft_cassette import (_CASSETTE_ELEMENTS, _CASSETTE_MAX_REPEAT_HITS,
                                   _assemble_expression_cassette,
                                   _cassette_internal_repeats)
 from splicecraft_seqanalysis import (_classify_part_from_plasmid, _check_acceptor_vector, _plan_chromosome_segments, _SEGMENT_STRATEGIES, _ev_frag_input_features, _find_orfs, _fragment_has_backbone_marker, _synthesis_lint, _fragment_backbone_marker_labels, _predict_transcript, _map_transcription)
-from splicecraft_util import (_iso_instant, _variant_group_key, _PLASMID_STATUS_VALUES, _check_export_extension, _feat_bounds, _feat_label, _feat_spans, _feature_traversal, _phred_in_alignment_frame, _read_rotation_in_rows, _normalize_collection_name, _notify_save_failure, _primer_tm_safe, _degenerate_tm_bracket, _record_is_circular, _safe_color_for_write, _sanitize_feat_type, _sanitize_gel_id, _sanitize_label, _sanitize_note, _sanitize_path, _scrub_path)
+from splicecraft_util import (_iso_instant, _variant_group_key, _PLASMID_STATUS_VALUES, _check_export_extension, _feat_bounds, _feat_label, _feat_spans, _feature_traversal, _phred_in_alignment_frame, _read_rotation_in_rows, _normalize_collection_name, _notify_save_failure, _primer_tm_safe, _degenerate_tm_bracket, _record_is_circular, _safe_color_for_write, _sanitize_feat_type, _sanitize_gel_id, _sanitize_label, _sanitize_note, _sanitize_path, _scrub_path, _ZENODO_CONCEPT_DOI, _citation_apa, _citation_bibtex, _citation_doi_url, _citation_text)
 from splicecraft_widgets import (_PLASMID_STATUS_COLORS)
-from splicecraft_backup import (_AGENT_BACKUP_LABELS, _PRE_UPDATE_NAME_RE, _export_migrate_archive, _list_recoverable_backups, _resolve_backup_label, _restore_from_backup, _restore_pre_update_snapshot, _restore_settings_preserving_trust)
+from splicecraft_backup import (_AGENT_BACKUP_LABELS, _PRE_UPDATE_NAME_RE, _PRE_UPDATE_SNAPSHOT_RETENTION, _create_pre_update_snapshot, _export_migrate_archive, _list_recoverable_backups, _pre_update_retention_pool, _prune_old_snapshots, _resolve_backup_label, _resolve_pre_update_backup_dir, _restore_from_backup, _restore_pre_update_snapshot, _restore_settings_preserving_trust, _run_data_dir_housekeeping)
 from splicecraft_biology import (_covered_identity, _phred_trim_bounds, _read_extent_for, _read_is_clipped, _pos_in_spans, _variant_gate_pos, _digest_with_enzymes, _enzyme_aliases, _enzyme_site_methylation_targets, _methylated_base_positions, _enzyme_cuts, _enzyme_resolve_one, _enzyme_signature, _resolve_enzyme_names, _scan_restriction_sites)
 from splicecraft_cloning import (_PCR_AMPLICON_HARD_CAP, _PCR_DEFAULT_MAX_AMPLICON, _PCR_MAX_AMPLICONS, _PCR_MAX_PRIMER_LEN, _PCR_MAX_TEMPLATE_BP, _PCR_MIN_PRIMER_LEN, _build_synthesis_l0_fragment, _design_gb_primers, _entry_vector_acceptor_overhangs, _grammar_position_by_type, _insilico_pcr_amplicons, _l0_part_from_syn_fragment)
 from splicecraft_dataaccess import (_active_enzyme_resolution, _agent_scan_library_for_key, _find_collection, _find_enzyme_collection, _find_library_entry_by_name, _find_parts_bin, _find_project, _get_active_enzyme_collection_name, _get_active_parts_bin_name, _get_active_project_name, _load_parts_bin_collections, _set_active_enzyme_collection_name, _set_active_parts_bin_name, _set_active_project_name)
 from splicecraft_fileio import (_export_fasta_to_path, _export_genbank_to_path, _export_gff_to_path, _extract_gbk_member, _fastq_count_reads, _fastq_path_to_records)
+from splicecraft_fileio import fetch_protein
 from splicecraft_gels import (_AGAROSE_CHOICES, _GEL_HEIGHT_MAX, _GEL_HEIGHT_MIN, _GEL_LANE_WIDTH_MAX, _GEL_LANE_WIDTH_MIN, _GEL_MAX_LANES, _agarose_mobility, _gel_bands_for_lane, _gel_resolve_enzymes, _render_gel_image)
 from splicecraft_persistence import (_safe_save_json_mirror)
 from splicecraft_regulatory import (_PROMOTER_MIN_SCORE, _TERM_MAX_STEM, _TERM_MIN_STEM, _TERM_MIN_U_TRACT, _TERM_U_TRACT_WINDOW, _scan_promoters, _scan_terminators)
@@ -481,6 +490,12 @@ _AGENT_ENTRY_PARAM_ENDPOINTS = frozenset({
     # attachment is refused.
     "find-sequence", "predict-transcript",
 })
+# `capture-features` was briefly added here on 2026-12-28 and taken straight
+# back out: `entry` carries a works-under-`--read-only` promise ("It is a
+# read ... because nothing in the path writes", test_entry_reads), and a write
+# can never honour it. Harvesting from an off-canvas entry is coherent in
+# itself, but it is not THIS parameter, and a second spelling of the same
+# concept is what `[INV-252]` calls a catch-all. `load-entry` first.
 
 
 def _agent_resolve_library_entry(key, coll_in):
@@ -832,7 +847,16 @@ _PAYLOAD_DECLARING_CALLS = frozenset({
 # "delete-from-library")` — whose second argument names the ENDPOINT and which
 # reads `collection` — as reading a key called "delete-from-library", and a
 # `collection` the helper accepts was refused with 400.
-_PAYLOAD_KEYED_READERS = frozenset({"_payload_bool"})
+# Helpers whose second argument IS the one payload key they read, so a
+# constant there is as readable as `payload.get("key")`. `_ot2_opt_float`
+# joined `_payload_bool` on 2026-12-29: it reads `payload[key]` and nothing
+# else, but the walk could only see that by recursing into it, where the
+# non-constant `key` made it answer None — which cost `ot2-cherrypick` its
+# routing-key guard, though it picks the COLLECTION it cherry-picks from
+# ([INV-256]). A reader goes in this set only if the key argument is the
+# whole of its payload access; anything that also reads a fixed key of its
+# own would under-report that key.
+_PAYLOAD_KEYED_READERS = frozenset({"_payload_bool", "_ot2_opt_float"})
 _PAYLOAD_KEYS_MAX_DEPTH = 4
 _PAYLOAD_KEYS_CACHE: "dict[object, frozenset | None]" = {}
 # Marks an entry of `_agent_payload_keys` that is a regex over key NAMES (an
@@ -907,6 +931,27 @@ def _payload_keys_of(fn, param: "int | str", depth: int,
                     if isinstance(e, _ast.Constant) and isinstance(e.value, str)]
             if len(vals) == len(node.iter.elts):
                 loop_consts.setdefault(node.target.id, set()).update(vals)
+                const_bindings[node.target.id] = (
+                    const_bindings.get(node.target.id, 0) + 1)
+        # `for key in _CASSETTE_ELEMENTS:` — a module-level collection of
+        # strings is as constant as the inline literal above, and counting
+        # only the literal form left `assemble-expression-cassette` unknown,
+        # which propagated to every handler that CALLS it: `save-cassette`
+        # inherited the blind spot and could not be guarded at all, while
+        # touching `_get_active_collection_name` to choose where it writes
+        # ([INV-254]). Resolved through the function's OWN globals, and only
+        # when the collection is non-empty and every member is a string, so a
+        # computed or mixed one stays unknown rather than guessed. Widening
+        # an accepted-key set can only ever under-refuse, never refuse a key
+        # the handler does read — the same safe direction as `[INV-252]`'s
+        # three rules.
+        if (isinstance(node, (_ast.For, _ast.comprehension))
+                and isinstance(node.target, _ast.Name)
+                and isinstance(node.iter, _ast.Name)):
+            const = glb.get(node.iter.id)
+            if (isinstance(const, (tuple, list, set, frozenset)) and const
+                    and all(isinstance(v, str) for v in const)):
+                loop_consts.setdefault(node.target.id, set()).update(const)
                 const_bindings[node.target.id] = (
                     const_bindings.get(node.target.id, 0) + 1)
         # `for role, rec in (("forward", fwd), ("reverse", rev)):` — a TUPLE
@@ -1262,6 +1307,48 @@ def _h_get_sequence(app, payload):
         "length": len(sub),
         "seq":    sub,
     }, basis)
+
+
+@_agent_endpoint("eval-rna-structure")
+def _h_eval_rna_structure(app, payload):
+    """Free energy of a GIVEN secondary structure on a sequence — the third of
+    the trio with ``fold-rna`` (find the MFE structure) and ``cofold-rna``
+    (fold two strands together). Use it to score a structure you already have:
+    a published hairpin, a terminator you designed, or `fold-rna`'s answer on
+    a variant of the sequence it was folded from.
+
+    Body: ``{sequence, structure}`` (aliases ``seq`` / ``dot_bracket``).
+    `structure` is dot-bracket and must be the same length as `sequence`; DNA
+    ``T`` is read as RNA ``U``. Returns ``{ok, dg, length}`` — `dg` in
+    kcal/mol under the same Turner-2004 model `fold-rna` uses, so the two are
+    directly comparable.
+
+    Note this evaluates the structure it is GIVEN: a structure that is not the
+    MFE one scores worse than `fold-rna`'s, which is the point. It is not a
+    check that your structure is the most stable one.
+    """
+    seq = payload.get("sequence")
+    if seq is None:
+        seq = payload.get("seq")
+    if not isinstance(seq, str):
+        return ({"error": "missing or non-string 'sequence'"}, 400)
+    structure = payload.get("structure")
+    if structure is None:
+        structure = payload.get("dot_bracket")
+    if not isinstance(structure, str):
+        return ({"error": "missing or non-string 'structure' "
+                          "(dot-bracket, same length as the sequence)"}, 400)
+    # Capped like `fold-rna`: the evaluator itself has no length limit, and an
+    # endpoint that folds up to a cap but scores without one is a hole in the
+    # same wall.
+    if len(seq) > _RNA_FOLD_MAX_LEN:
+        return ({"error": f"sequence too long ({len(seq)} > "
+                          f"{_RNA_FOLD_MAX_LEN} nt cap)"}, 400)
+    try:
+        dg = _rna_eval_structure(seq, structure)
+    except (ValueError, KeyError, IndexError) as exc:
+        return ({"error": str(exc) or "invalid structure"}, 400)
+    return {"ok": True, "dg": round(float(dg), 2), "length": len(structure)}
 
 
 @_agent_endpoint("fold-rna")
@@ -5073,6 +5160,70 @@ _AGENT_SETTINGS_ALLOWLIST: "dict[str, tuple]" = {
 }
 
 
+# Allowlist keys whose VALUE NAMES A LOCAL ENTITY that must already exist.
+# `[INV-254]`. The withheld-key refusal above says a `dedicated_endpoint`
+# "does the referential checks this door cannot" — and that was true of
+# exactly one key. `active_collection` routes through the guarded switch
+# below; `active_enzyme_collection` has a dedicated endpoint that refuses an
+# unknown name while `set-setting` accepted one with a 200, and the other
+# three had no check at any door. A pointer at a collection that does not
+# exist is not inert: `_active_enzyme_allowed_set` reads a MISSING collection
+# as None, and None means "scan the full master catalog" — the exact hazard
+# its own docstring names ("the widest possible answer, presented as theirs"),
+# which the 2026-09-22 audit closed for unresolvable enzymes and left open for
+# an unresolvable collection NAME.
+#
+# Resolvers take the cleaned value and return None when nothing matches.
+_AGENT_SETTINGS_REFERENTS: "dict[str, tuple]" = {
+    "active_enzyme_collection":   (_find_enzyme_collection, "enzyme collection"),
+    "active_protocol_collection": (_find_protocol_collection, "protocol collection"),
+    "active_labware_collection":  (_find_labware_collection, "labware collection"),
+    "babs_model_collection":      (_find_model_collection, "model collection"),
+    "active_grammar":             (lambda v: _all_grammars().get(v), "grammar"),
+}
+
+# The other side of that list, by name, so a key that names something and is
+# NOT checked is a decision: `test_settings_referents_are_complete` fails on
+# an `active_*` key absent from both tables.
+_AGENT_SETTINGS_NO_REFERENT: "dict[str, str]" = {
+    "active_collection": "routed through the guarded collection switch below, "
+                         "which does the same check and more",
+    "babs_model": "names an Ollama model on a server that may not be running; "
+                  "existence is a network question, not a local one",
+    "babs_agent_model": "names an Ollama model — see `babs_model`",
+    "babs_learn_slug": "names a corpus inside the separate babs checkout, "
+                       "which may not be installed",
+}
+
+
+@_agent_endpoint("cite")
+def _h_cite(app, payload):
+    """How to cite the version that is actually running — the agent-side
+    counterpart of ``splicecraft --citation``, which was a CLI flag with no
+    endpoint beside it (`[INV-254]`).
+
+    Body: none. Returns ``{version, released, doi, doi_url, apa, bibtex,
+    text}``. `apa` and `bibtex` are ready to paste; `text` is the whole block
+    the CLI prints, including the note about concept-vs-version DOIs.
+
+    The DOI is the **concept** DOI and always resolves to the newest release.
+    To cite this exact version, open the record and pick it from the version
+    list — `version` here is what is running, not what the DOI points at.
+    """
+    version = str(_state._sc_version or "")
+    released = str(_state._sc_released or "")
+    return {
+        "ok":       True,
+        "version":  version,
+        "released": released,
+        "doi":      _ZENODO_CONCEPT_DOI or None,
+        "doi_url":  _citation_doi_url() or None,
+        "apa":      _citation_apa(version, released),
+        "bibtex":   _citation_bibtex(version, released),
+        "text":     _citation_text(version, released),
+    }
+
+
 @_agent_endpoint("ledger-verify")
 def _h_ledger_verify(app, payload):
     """Recompute the provenance ledger's hash chain and report whether it is
@@ -5230,6 +5381,16 @@ def _h_set_setting(app, payload):
     cleaned, err = validator(payload.get("value"))
     if err is not None:
         return ({"error": f"{key!r}: {err}"}, 400)
+    # A pointer may be CLEARED (empty = "none selected"), but it may not be
+    # aimed at something that does not exist. See `_AGENT_SETTINGS_REFERENTS`.
+    referent = _AGENT_SETTINGS_REFERENTS.get(key)
+    if referent is not None and cleaned:
+        _resolve, _noun = referent
+        if _resolve(cleaned) is None:
+            return ({"error": f"no {_noun} named {cleaned!r} — {key!r} would "
+                              f"point at nothing. Create it first, or pass an "
+                              f"empty value to clear the pointer.",
+                     "key": key, "value": cleaned}, 404)
     if key == "active_collection":
         # The pointer alone is not the switch: `plasmid_library.json` still
         # held the OLD collection, so the next ordinary save mirrored those
@@ -6384,6 +6545,122 @@ def _h_import_feature_preset(app, payload):
             "count": len(new_entries), "replaced": replaced}
 
 
+@_agent_endpoint("capture-features", write=True)
+def _h_capture_features(app, payload):
+    """Capture a plasmid's annotated features INTO the user's feature library,
+    so they can be re-annotated onto other constructs. `[INV-254]`.
+
+    Body: ``{names?: [...], types?: [...]}``. With no filter every
+    non-``source`` feature is captured; ``names`` selects by label and
+    ``types`` by feature type (both may be given, and a feature must match
+    both to be taken).
+
+    Captures from the LOADED record, like every other feature write
+    (``add-feature``, ``update-feature``, ``delete-feature``). It takes no
+    ``entry``: that parameter carries a works-under-``--read-only`` promise
+    which a write cannot honour. To harvest a library entry, ``load-entry``
+    it first.
+
+    **This is the only way into the feature library besides
+    ``import-feature-preset``.** ``add-feature`` / ``add-features`` annotate
+    the LOADED RECORD and write nothing to the library; the two were easy to
+    confuse because the library is what `list-feature-library` lists.
+
+    Each captured feature becomes an ordinary library entry whose `sequence`
+    is the feature's own 5'→3' DNA — reverse-strand features store the
+    revcomp, and a spliced or origin-spanning feature is assembled in
+    TRAVERSAL order, so an exon-joined gene captures as the gene and not as a
+    cyclically rotated one (`[INV-182]` / `[INV-221]`; this is the same
+    extraction the Add Feature modal's "Import from library plasmid" uses).
+
+    Replaces any existing entry with the same ``(name, feature_type)`` —
+    latest-write-wins, the rule ``import-feature-preset`` and
+    ``create-feature-library`` already use. 404 if a requested `names` entry
+    is not on the molecule, and nothing is written in that case: the capture
+    is all-or-nothing rather than half-applied.
+
+    Presets are NOT touched. They live in code, never in `features.json`, and
+    only `_load_features_with_presets` ever merges the two for a read-only
+    browse view — so what is saved here is the user's own library alone.
+    """
+    record = getattr(app, "_current_record", None)
+    if record is None:
+        return ({"error": "no plasmid loaded — load-entry or load-file "
+                          "first, then capture from it"}, 400)
+
+    names = payload.get("names")
+    if names is not None:
+        if not isinstance(names, list) or not names:
+            return ({"error": "'names' must be a non-empty list of strings"}, 400)
+        for n in names:
+            if not isinstance(n, str) or not n.strip():
+                return ({"error": "every entry in 'names' must be a string"}, 400)
+    types = payload.get("types")
+    if types is not None:
+        if not isinstance(types, list) or not types:
+            return ({"error": "'types' must be a non-empty list of strings"}, 400)
+        for t in types:
+            if not isinstance(t, str) or not t.strip():
+                return ({"error": "every entry in 'types' must be a string"}, 400)
+
+    try:
+        extracted = _extract_feature_entries_from_record(record)
+    except (TypeError, ValueError, AttributeError) as exc:
+        return ({"error": f"could not read features: {exc}"}, 400)
+
+    want_names = {n.strip().casefold() for n in names} if names else None
+    want_types = {t.strip().casefold() for t in types} if types else None
+    resolved: "list[dict]" = []
+    seen_keys: set = set()
+    for ent in extracted:
+        nm = str(ent.get("name") or "")
+        ft = str(ent.get("feature_type") or "")
+        if want_names is not None and nm.strip().casefold() not in want_names:
+            continue
+        if want_types is not None and ft.strip().casefold() not in want_types:
+            continue
+        # Same identity-not-spelling dedupe as `import-feature-preset`: two
+        # features with one name and type are one entry, and reporting
+        # `count: 2` for a library that gained one is a lie a caller acts on.
+        key = (nm, ft)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        resolved.append(ent)
+
+    if want_names is not None:
+        found = {str(e.get("name") or "").strip().casefold() for e in resolved}
+        unmatched = sorted(n for n in want_names if n not in found)
+        if unmatched:
+            return ({"error": f"no feature(s) named {unmatched} on this "
+                              f"molecule", "unmatched": unmatched}, 404)
+    if not resolved:
+        return ({"error": "no features to capture (the molecule has none "
+                          "matching, or carries only a 'source' feature)"}, 400)
+    if len(resolved) > 500:
+        return ({"error": f"capped at 500 features per call "
+                          f"({len(resolved)} matched) — narrow it with "
+                          f"'names' or 'types'", "matched": len(resolved)}, 400)
+
+    # RMW under the cache lock so a concurrent feature write can't be lost.
+    with _state._cache_lock:
+        entries = _load_features()
+        replaced = 0
+        for entry in resolved:
+            key = (entry.get("name"), entry.get("feature_type"))
+            before = len(entries)
+            entries = [e for e in entries
+                       if (e.get("name"), e.get("feature_type")) != key]
+            replaced += before - len(entries)
+            entries.append(entry)
+        if (err := _agent_save_or_500(
+                lambda: _save_features(entries), "features")) is not None:
+            return err
+    return {"ok": True,
+            "captured": [str(e.get("name") or "") for e in resolved],
+            "count": len(resolved), "replaced": replaced}
+
+
 @_agent_endpoint("update-feature-library", write=True)
 def _h_update_feature_library(app, payload):
     """Update a feature-library entry, looked up by (name,
@@ -6522,6 +6799,9 @@ def _h_add_codon_table(app, payload):
                    mode?: "heg"|"genome", name?: str}``
       * File:    ``{source: "file", path: str, mode?: "heg"|"genome",
                    name?: str}`` — build from a LOCAL CDS FASTA (offline)
+      * TSV:     ``{source: "tsv", name: str, text: str, taxid?: str}`` —
+                   a pasted / exported usage table (tab, comma or
+                   whitespace delimited), parsed offline
       * Raw:     ``{name: str, taxid?: str, raw: {<codon>: count, ...}}``
 
     The Kazusa fetch is size-capped at `_KAZUSA_MAX_RESPONSE_BYTES`
@@ -6532,6 +6812,13 @@ def _h_add_codon_table(app, payload):
     derives each codon's amino acid from the standard genetic code so
     the stored table is the canonical ``{codon: (aa, count)}`` shape the
     optimizer consumes (snag #17).
+
+    The ``tsv`` source exists because `raw` cannot express the usual
+    export: it takes integer counts, and a frequency-per-thousand table
+    has fractional values. Choosing the count column and its scale is
+    then the caller's problem, and it is the one decision with a recorded
+    way to silently invert a host's codon preference — so it stays in
+    `_parse_codon_tsv`, which decides it ONCE for the whole file.
     """
     source = payload.get("source", "user")
     if not isinstance(source, str):
@@ -6636,6 +6923,69 @@ def _h_add_codon_table(app, payload):
             "taxid":  entry["taxid"],
             "source": entry["source"],
         }}
+    if source == "tsv":
+        # A pasted / exported usage table, parsed by THE parser the Import
+        # tab uses. This is not sugar over the `raw` path: `raw` takes
+        # ``{codon: count}`` as non-negative INTEGERS, and the usual export
+        # is frequency-per-thousand with fractional values (15.3 beside
+        # 25.0). Getting those into `raw` means the caller first decides
+        # which column is the count and how to scale it — the one decision
+        # `_parse_codon_tsv` documents as having gone wrong before, scaling
+        # the fractional rows by 1000 and leaving the whole-numbered ones
+        # alone, putting one synonymy family 1000x apart and INVERTING the
+        # host's codon preference. The optimizer this feeds is
+        # mission-critical, so the scale decision stays in the one function
+        # that has tests for it rather than being re-derived per caller.
+        text = payload.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return ({"error": "missing 'text' (the codon-usage table) for "
+                              "tsv source"}, 400)
+        if len(text) > _CODON_TSV_MAX_CHARS:
+            return ({"error": f"'text' exceeds the {_CODON_TSV_MAX_CHARS:,}"
+                              f"-character codon-table cap"}, 413)
+        name_in = _sanitize_label(payload.get("name"), max_len=200)
+        if not name_in:
+            return ({"error": "missing 'name'"}, 400)
+        try:
+            raw = _parse_codon_tsv(text)
+        except ValueError as exc:
+            # The parser's messages name the offending line and why, and
+            # they are the actionable part of the answer — surfaced rather
+            # than flattened to "bad table", exactly as the Import tab's
+            # status line does.
+            return ({"error": f"codon table rejected: {exc}"}, 422)
+        # A table that cannot encode some residue at all is refused HERE
+        # rather than at design time: `_codon_optimize` raises only for a
+        # protein that happens to contain the missing one, so a stored
+        # partial table reads as fine until the first construct that needs
+        # it. Same rule the Kazusa path has enforced since 2026-05-27, now
+        # applied to arbitrary pasted text too ([INV-257]).
+        gaps = _codon_table_missing_aas(raw)
+        if gaps:
+            return ({"error":
+                      f"codon table rejected: no codon for "
+                      f"{', '.join(gaps)} — a table that cannot encode a "
+                      f"residue optimizes every protein WITHOUT it and then "
+                      f"fails on the first one that needs it, naming the "
+                      f"amino acid rather than the table. Paste the full "
+                      f"usage table (all 64 codons, zero-count rows "
+                      f"included).",
+                      "missing_aas": gaps,
+                      "n_codons": len(raw)}, 422)
+        taxid_raw = payload.get("taxid", "")
+        taxid = (_sanitize_label(taxid_raw, max_len=32) if taxid_raw else "")
+        try:
+            entry = _codon_tables_add(name_in, taxid, raw, source="user")
+        except (OSError, RuntimeError) as exc:
+            _log.exception("agent add-codon-table: save failed")
+            _notify_save_failure(_state._LIVE_APP_REF.get(),
+                                  "Codon tables", exc)
+            return ({"error": f"save failed: {_scrub_path(str(exc))}"}, 500)
+        return {"ok": True, "entry": {
+            "name":   entry["name"],
+            "taxid":  entry["taxid"],
+            "source": entry["source"],
+        }, "n_codons": len(raw)}
     # Raw path.
     name_in = _sanitize_label(payload.get("name"), max_len=200)
     if not name_in:
@@ -14158,6 +14508,42 @@ def _h_genbank_search(app, payload):
             "total_matches": total, "count": len(results), "results": results}
 
 
+@_agent_endpoint("fetch-protein")
+def _h_fetch_protein(app, payload):
+    """Fetch a PROTEIN record from NCBI by accession (``db=protein``).
+    Body: ``{accession}``. `[INV-254]`.
+
+    The gap this closes is visible one docstring up: ``genbank-search`` takes
+    ``db: "protein"`` and tells the caller to feed a hit's accession to
+    ``fetch`` — which is nucleotide-only, so a protein hit had nowhere to go,
+    while ``blast`` and ``hmmscan`` both take protein queries.
+
+    Requires arming Settings → "Allow Babs online database lookups" (403
+    otherwise); only the accession leaves the box. Read-only — unlike
+    ``fetch`` this loads nothing onto the canvas, because a protein is not a
+    molecule the map can draw. Returns ``{accession, description, sequence,
+    length}`` with `sequence` the uppercase amino-acid string; feed it
+    straight to ``blast`` / ``hmmscan``, or to ``optimize-protein`` to design
+    a coding sequence for it.
+    """
+    if not _online_lookups_armed():
+        return _online_lookups_refusal()
+    accession = _sanitize_accession(payload.get("accession"))
+    if accession is None:
+        return ({"error": "missing or invalid 'accession' "
+                          "(expected [A-Za-z0-9._-]{1,32})"}, 400)
+    try:
+        description, sequence = fetch_protein(accession)
+    except ValueError as exc:
+        # NCBI answered, but not with one matching record — a caller's
+        # mistake, not a transport failure.
+        return ({"error": str(exc), "accession": accession}, 404)
+    except Exception as exc:
+        return _online_lookup_error(exc, "fetch-protein")
+    return {"ok": True, "accession": accession, "description": description,
+            "sequence": sequence, "length": len(sequence)}
+
+
 @_agent_endpoint("taxon-search")
 def _h_taxon_search(app, payload):
     """Resolve an ORGANISM NAME to an NCBI taxid. Body:
@@ -14630,6 +15016,239 @@ def _h_restore_pre_update_snapshot(app, payload):
     for cache_attr in _MASTER_DELETE_CACHE_ATTRS:
         _state._reset_master_delete_cache_hook(cache_attr)
     return {"ok": True, "report": report}
+
+
+# The marker that distinguishes a snapshot THIS endpoint took from one
+# `splicecraft update` took for an upgrade rollback. Both live in the same
+# retention pool, and the difference decides whether a prune is routine or
+# is eating the user's only way back from a bad upgrade.
+_AGENT_SNAPSHOT_VERSION_PREFIX = "agent-"
+
+
+def _agent_snapshot_is_recovery_copy(snap: dict) -> bool:
+    """True when `snap` is a recovery copy THIS door did not take — a
+    `splicecraft update` rollback, or the pre-restore undo copy
+    `restore-pre-update-snapshot` makes. Those are the ones whose loss the
+    user cannot ask for again; one this endpoint took, it can simply retake."""
+    return not str(snap.get("from_version") or "").startswith(
+        _AGENT_SNAPSHOT_VERSION_PREFIX)
+
+
+@_agent_endpoint("snapshot-data", write=True)
+def _h_snapshot_data(app, payload):
+    """Take a complete, restorable snapshot of the user's data RIGHT NOW —
+    the thing to call before a risky batch. Body: ``{force?: bool}``.
+
+    Snapshots every user-data file and directory into a fresh timestamped
+    directory OUTSIDE the data dir, with a manifest and per-file SHA-256,
+    and returns its ``id``. That id goes straight to
+    ``restore-pre-update-snapshot``, so create → ``list-pre-update-snapshots``
+    → restore is one loop an agent can drive on its own.
+
+    Captures what is ON DISK. An unsaved canvas edit is not in it (that is
+    the point: the snapshot is the state you can get back to), so this does
+    NOT refuse on a dirty canvas — ``force`` here means something else, below.
+
+    **Not the daily snapshot.** `_snapshot_data_files` writes one copy per
+    file per CALENDAR DAY into ``<data-dir>/snapshots/`` and skips a file
+    whose copy for today already exists. Every launch takes it, so calling
+    it mid-session writes nothing at all (measured: second same-day call
+    returns ``[]`` and the copy on disk still holds the PRE-batch bytes).
+    A door onto that would answer ``ok`` while leaving the agent with a
+    safety net that does not cover anything it just did — so this endpoint
+    wraps the complete snapshot instead, which is fresh on every call.
+
+    **Retention is shared with `splicecraft update`.** The pool keeps
+    `_PRE_UPDATE_SNAPSHOT_RETENTION` snapshots, oldest pruned first, and
+    upgrade-rollback copies sit in the same pool (sacred invariant #39), as
+    does the pre-restore undo copy `restore-pre-update-snapshot` leaves.
+    ``pruned`` always reports what this call removed, by id and version — a
+    recovery copy that silently stopped existing is the whole hazard here.
+    If the call would prune the LAST copy this door did not take, it is
+    refused with a 409 instead; ``{"force": true}`` accepts that. One
+    snapshot before a batch never trips it; a loop of five is stopped on the
+    iteration that would leave the user with none.
+    """
+    keep = _PRE_UPDATE_SNAPSHOT_RETENTION
+    # Check-then-act under the same lock the snapshot copy loop takes. The
+    # agent server is threaded, so two `snapshot-data` calls in flight could
+    # otherwise each read a pool in which a rollback survives, and between
+    # them prune every one — the exact loss the 409 below exists to stop.
+    # `_state._cache_lock` is an RLock, so the nested acquire inside
+    # `_create_pre_update_snapshot` re-enters freely on this thread.
+    with _state._cache_lock:
+        return _snapshot_data_locked(payload, keep)
+
+
+def _snapshot_data_locked(payload, keep: int):
+    """The body of `snapshot-data`, with `_state._cache_lock` already held."""
+    before = _list_pre_update_snapshots()
+    # Predict from the list the SWEEP reads, not the one the listing reads.
+    # `_list_pre_update_snapshots` skips a snapshot whose manifest is
+    # missing, oversized or unparseable; `_enforce_pre_update_retention`
+    # counts and prunes it regardless. Predicting from the listing therefore
+    # under-counts the pool, and this guard measured 0 doomed while the sweep
+    # went on to delete an update rollback — reporting it only afterwards, in
+    # `pruned`. Proven on a pool of 4 manifest-less dirs + 1 rollback
+    # ([INV-257], 2026-12-29).
+    try:
+        pool = _pre_update_retention_pool(_resolve_pre_update_backup_dir())
+    except OSError:
+        pool = []
+    by_path = {str(s.get("path") or ""): s for s in before}
+    # `_create_pre_update_snapshot` adds one and then prunes to `keep`, so
+    # the oldest `len(pool) + 1 - keep` are the ones about to go. The pool is
+    # newest-first, so they are the tail.
+    n_doomed = max(0, len(pool) + 1 - keep)
+    doomed_paths = [p for _m, p in pool[len(pool) - n_doomed:]] if n_doomed else []
+    # A doomed directory the listing never saw is not restorable anyway, so
+    # it is not a recovery copy — but it still occupies a slot, which is why
+    # the COUNT had to come from the pool.
+    doomed = [by_path[str(p)] for p in doomed_paths if str(p) in by_path]
+    rollbacks = [s for s in before if _agent_snapshot_is_recovery_copy(s)]
+    doomed_rollbacks = [s for s in doomed
+                        if _agent_snapshot_is_recovery_copy(s)]
+    if (rollbacks and len(doomed_rollbacks) >= len(rollbacks)
+            and not _payload_bool(payload, "force", False)):
+        # "Recovery snapshot this door did not take" rather than
+        # "upgrade rollback": a pre-restore snapshot (taken by
+        # `restore-pre-update-snapshot` so a bad restore can be undone) is
+        # not an upgrade's, and it is the MOST time-critical copy in the
+        # pool. Both are protected by the same rule, so both are named by it.
+        plural = "" if len(rollbacks) == 1 else "s"
+        return ({"error":
+                  f"this snapshot would prune the last {len(rollbacks)} "
+                  f"recovery snapshot{plural} this door did not take "
+                  f"({', '.join(str(s.get('from_version') or '?') for s in rollbacks)})"
+                  f" — the pool is at its limit of {keep} and prunes "
+                  f"oldest-first. Restore or export what you still need via "
+                  f"`list-pre-update-snapshots`, or pass "
+                  f"{{\"force\": true}} to accept losing "
+                  f"{'it' if len(rollbacks) == 1 else 'them'}.",
+                  "keep": keep,
+                  # Every directory the sweep would take, named from the
+                  # POOL — a manifest-less one is unrestorable but still
+                  # costs a slot, so omitting it would understate the cost.
+                  "would_prune": [p.name for p in doomed_paths],
+                  }, 409)
+    try:
+        # `retention` passed EXPLICITLY, not left to the engine's default:
+        # that default is bound at def time in `splicecraft_backup`, so the
+        # `keep` this handler reasons about — and names in its refusal — would
+        # be a PREDICTION made from a different copy of the number. Handing
+        # the engine the same value makes the prediction and the action one
+        # thing, and is what lets a test move the retention at all.
+        snap = _create_pre_update_snapshot(
+            f"{_AGENT_SNAPSHOT_VERSION_PREFIX}{_state._sc_version}",
+            retention=keep)
+    except (OSError, RuntimeError) as exc:
+        # RuntimeError as well as OSError: the L2 write chokepoint refuses an
+        # unauthorised write with one, and a refusal that reached the caller
+        # as a bare traceback instead of a scrubbed message would read as a
+        # crash rather than as a policy answer. Mirrors `reclaim-disk`.
+        _log.exception("agent snapshot-data: snapshot failed")
+        return ({"error": f"snapshot failed: {_scrub_path(str(exc))}"}, 500)
+    after = _list_pre_update_snapshots()
+    # Diff the POOL, for the same reason the prediction reads it: a pruned
+    # manifest-less directory is invisible to the listing, and a cost the
+    # caller is not told about is the whole hazard here. `from_version`
+    # comes from the listing where it knew one.
+    try:
+        after_pool = {str(p) for _m, p in
+                      _pre_update_retention_pool(_resolve_pre_update_backup_dir())}
+    except OSError:
+        after_pool = set()
+    pruned = [{"id": p.name,
+               "from_version": str(
+                   (by_path.get(str(p)) or {}).get("from_version") or "?")}
+              for _m, p in pool if str(p) not in after_pool]
+    mine = next((s for s in after if str(s.get("path") or "") == str(snap)),
+                None) or {}
+    return {"ok": True,
+            "id": snap.name,
+            "path": str(snap),
+            "n_files": mine.get("n_files", 0),
+            "n_dirs": mine.get("n_dirs", 0),
+            "total_size": mine.get("total_size", 0),
+            # What this call cost, always — a prune the caller is not told
+            # about is a recovery copy that silently stopped existing.
+            "pruned": pruned,
+            "keep": keep,
+            "count": len(after),
+            "restore_with": "restore-pre-update-snapshot",
+            "ignored": _agent_ignored_keys(payload, ())}
+
+
+@_agent_endpoint("reclaim-disk", write=True)
+def _h_reclaim_disk(app, payload):
+    """Reclaim the disk the safety nets have accumulated. Body: ``{}``.
+
+    Runs exactly what every launch runs — compress older timestamped
+    backups, enforce the backup count/byte caps, bound the
+    ``lost_entries/`` spillover, GC orphaned sequence blobs — and then
+    prunes expired DAILY snapshots on the same
+    retention the launch path uses. **It can only do what a relaunch would
+    already do**, which is what makes it safe to expose: no parameter widens
+    what is deleted, because there is nothing an agent should be able to
+    delete here that a launch would not.
+
+    Returns ``bytes_before`` / ``bytes_after`` / ``reclaimed`` for the data
+    dir, and ``snapshots_pruned``. Synchronous and CPU-heavy — compressing a
+    large backup takes seconds (launch runs it on a daemon thread for that
+    reason); the agent server is threaded, so a long call does not block
+    other requests.
+
+    Nothing recoverable is removed that the caps would not have removed at
+    the next launch: `_safe_save_json`'s ``.bak`` rotation, the daily
+    snapshots inside retention, and the pre-update snapshots are untouched.
+    """
+    data_dir = _state._DATA_DIR
+
+    def _dir_bytes(root) -> int:
+        total = 0
+        try:
+            for p in root.rglob("*"):
+                try:
+                    if p.is_file():
+                        total += p.stat().st_size
+                except OSError:
+                    continue
+        except OSError:
+            return total
+        return total
+
+    before_bytes = _dir_bytes(data_dir)
+    snap_dir = data_dir / _state._SNAPSHOT_DIR_NAME
+    n_snaps_before = len(list(snap_dir.glob("*"))) if snap_dir.is_dir() else 0
+    try:
+        _run_data_dir_housekeeping(data_dir)
+    except (OSError, RuntimeError) as exc:
+        _log.exception("agent reclaim-disk: housekeeping failed")
+        return ({"error": f"housekeeping failed: {_scrub_path(str(exc))}"},
+                500)
+    # The daily-snapshot tier prunes only from `_snapshot_data_files`, i.e.
+    # once per launch. A long-lived `--agent` daemon therefore never reaps
+    # it. Same retention constant, same refuse-unauthorised-delete gate; the
+    # launch function is left alone rather than taught a new deletion.
+    try:
+        if snap_dir.is_dir():
+            _prune_old_snapshots(snap_dir)
+    except (OSError, RuntimeError) as exc:
+        _log.exception("agent reclaim-disk: snapshot prune failed")
+        return ({"error": f"snapshot prune failed: {_scrub_path(str(exc))}"},
+                500)
+    n_snaps_after = len(list(snap_dir.glob("*"))) if snap_dir.is_dir() else 0
+    after_bytes = _dir_bytes(data_dir)
+    return {"ok": True,
+            "bytes_before": before_bytes,
+            "bytes_after": after_bytes,
+            # Housekeeping COMPRESSES as well as prunes, so this is net
+            # reclaimed, not bytes deleted. Negative is possible in
+            # principle (a compressed copy written beside an original that
+            # another step then keeps) and is reported as it measured.
+            "reclaimed": before_bytes - after_bytes,
+            "snapshots_pruned": max(0, n_snaps_before - n_snaps_after),
+            "ignored": _agent_ignored_keys(payload, ())}
 
 
 @_agent_endpoint("simulate-pcr")
@@ -16585,6 +17204,58 @@ def _h_set_active_enzyme_collection(app, payload):
     return {"ok": True, "name": name}
 
 
+# The protocol / labware active pointers, `[INV-254]`. Every other collection
+# type had this pair; these two were reachable only through `set-setting`,
+# which checked the NAME'S FORMAT and never that the collection existed.
+# Mirrors the enzyme-collection pair above exactly, including `null` to clear.
+
+
+@_agent_endpoint("get-active-protocol-collection")
+def _h_get_active_protocol_collection(app, payload):
+    """Return the active protocol-collection name (``""`` when none is
+    selected). The AUTOLAB workbench saves and lists protocols against it."""
+    return {"ok": True, "name": _get_active_protocol_collection_name()}
+
+
+@_agent_endpoint("set-active-protocol-collection", write=True)
+def _h_set_active_protocol_collection(app, payload):
+    """Set or clear the active protocol collection. Body:
+    ``{name: str | null}`` — ``null`` clears the pointer. Refuses a name that
+    does not resolve to an existing collection."""
+    name = payload.get("name")
+    if name is not None and (not isinstance(name, str) or not name.strip()):
+        return ({"error": "'name' must be a non-empty string or null"}, 400)
+    if isinstance(name, str):
+        name = name.strip()
+        if _find_protocol_collection(name) is None:
+            return ({"error": f"unknown protocol collection {name!r}"}, 404)
+    _set_active_protocol_collection_name(name or "")
+    return {"ok": True, "name": name or ""}
+
+
+@_agent_endpoint("get-active-labware-collection")
+def _h_get_active_labware_collection(app, payload):
+    """Return the active labware-collection name (``""`` when none is
+    selected). Custom labware definitions are grouped by it."""
+    return {"ok": True, "name": _get_active_labware_collection_name()}
+
+
+@_agent_endpoint("set-active-labware-collection", write=True)
+def _h_set_active_labware_collection(app, payload):
+    """Set or clear the active labware collection. Body:
+    ``{name: str | null}`` — ``null`` clears the pointer. Refuses a name that
+    does not resolve to an existing collection."""
+    name = payload.get("name")
+    if name is not None and (not isinstance(name, str) or not name.strip()):
+        return ({"error": "'name' must be a non-empty string or null"}, 400)
+    if isinstance(name, str):
+        name = name.strip()
+        if _find_labware_collection(name) is None:
+            return ({"error": f"unknown labware collection {name!r}"}, 404)
+    _set_active_labware_collection_name(name or "")
+    return {"ok": True, "name": name or ""}
+
+
 @_agent_endpoint("auto-detect-entry-vectors", write=True)
 def _h_auto_detect_entry_vectors(app, payload):
     """Run the Type-IIS-digest auto-detection pass across every
@@ -16713,6 +17384,140 @@ def _h_ot2_compile(app, payload):
     except _ot2.OT2Error as exc:
         return ({"error": str(exc)}, 400)
     return out
+
+
+@_agent_endpoint("ot2-discover")
+def _h_ot2_discover(app, payload):
+    """Find OT-2 robots reachable from this machine — "where is the robot",
+    which every other ``ot2-*`` endpoint needs a host for and none could
+    answer. The GUI has had `OT2DiscoverModal` since the driver landed; until
+    `[INV-253]` the agent had nothing, and because ``ot2_host`` is withheld
+    from the settings allowlist it could neither find the robot nor be told
+    where it was.
+
+    Merges mDNS responders, a bounded sweep of this machine's own ``/24``
+    (USB link-local included) and the persisted ``ot2_host``, then CONFIRMS
+    every candidate with a real ``GET /health`` carrying an Opentrons version
+    signature — so a random service listening on :31950 is never reported as
+    a robot.
+
+    Body, all optional: ``{"mdns"?: true, "probe_timeout"?: 0.8,
+    "max_hosts"?: 1024}``.
+
+    Returns ``{robots: [{host, name, model, fw_version, api_version,
+    system_version, serial, source}], n, probed, mdns}``. **``probed`` is the
+    number of addresses actually contacted**, reported beside the result for
+    the same reason `guide-offtargets` reports ``searched_bp``: an empty
+    ``robots`` means "nothing answered on the addresses named here", NEVER
+    "this network has no OT-2", and from the list alone a caller cannot tell
+    those two apart. ``max_hosts`` caps the SUBNET SWEEP, so ``probed`` can
+    exceed it by the handful of mDNS responders and the persisted host, which
+    are named candidates rather than swept ones.
+
+    There is deliberately NO caller-supplied host list. `_ot2_discover`
+    exempts its ``extra_hosts`` from the LAN-address filter (they are the
+    user's own config, not discovery), so taking one here would hand an agent
+    a probe it could aim off-LAN. To contact one specific robot use
+    ``ot2-status`` with ``host``, which goes through the full address gate.
+    A ``host`` / ``hosts`` / ``extra_hosts`` key is **refused by name** rather
+    than ignored: silently sweeping the whole LAN for a caller that asked
+    about one address is a well-formed request answered about something else.
+    """
+    import urllib.error
+
+    # Refused, not dropped. `host` is a legitimate key on every OTHER `ot2-*`
+    # endpoint, so a caller reaching for it here is making a reasonable
+    # mistake and must be told, not quietly given a different answer.
+    #
+    # DO NOT fold these into `[k for k in (...) if k in payload]`. That reads
+    # better and costs this endpoint its routing-key guard: written as a
+    # comprehension, `_agent_payload_keys` answers None and the dispatcher
+    # treats None as NOT CHECKED, so every `[INV-251]` selector (`name`,
+    # `id`, `collection`, …) goes from a 400 back to silence. Measured both
+    # ways on 2026-12-28 — spelled out it reads all six keys. `[INV-252]`'s
+    # rule, one construct further out: a tidier handler that cannot be
+    # analysed is a handler that is no longer protected.
+    aimed = []
+    if "host" in payload:
+        aimed.append("host")
+    if "hosts" in payload:
+        aimed.append("hosts")
+    if "extra_hosts" in payload:
+        aimed.append("extra_hosts")
+    if aimed:
+        return ({"error": f"{', '.join(repr(k) for k in aimed)} not accepted "
+                          f"here: discovery searches this machine's own "
+                          f"network and takes no address list. To contact one "
+                          f"robot, pass 'host' to 'ot2-status'.",
+                 "refused": aimed}, 400)
+
+    mdns = payload.get("mdns", True)
+    if not isinstance(mdns, bool):
+        return ({"error": "'mdns' must be true or false"}, 400)
+
+    probe_timeout = _ot2._OT2_DISCOVER_PROBE_TIMEOUT
+    if payload.get("probe_timeout") is not None:
+        probe_timeout = _coerce_float(payload["probe_timeout"],
+                                      name="probe_timeout")
+        if isinstance(probe_timeout, str):
+            return ({"error": probe_timeout}, 400)
+        # Refused, not clamped: a silent engine cap reports a sweep the caller
+        # did not ask for and cannot see (the open `assemble-expression-cassette`
+        # item from the 2026-12-17 audit — don't add a second one).
+        if not 0.1 <= probe_timeout <= 5.0:
+            return ({"error": "'probe_timeout' must be between 0.1 and 5.0 "
+                              "seconds", "given": probe_timeout}, 400)
+
+    max_hosts = _ot2._OT2_DISCOVER_MAX_HOSTS
+    if payload.get("max_hosts") is not None:
+        max_hosts = _coerce_int(payload["max_hosts"], name="max_hosts")
+        if isinstance(max_hosts, str):
+            return ({"error": max_hosts}, 400)
+        if not 1 <= max_hosts <= _ot2._OT2_DISCOVER_MAX_HOSTS:
+            return ({"error": "'max_hosts' must be between 1 and "
+                              f"{_ot2._OT2_DISCOVER_MAX_HOSTS}",
+                     "given": max_hosts,
+                     "cap": _ot2._OT2_DISCOVER_MAX_HOSTS}, 400)
+
+    persisted = str(_get_setting("ot2_host", "") or "").strip()
+    probed = {"total": 0}
+
+    def _on_progress(done, total):
+        probed["total"] = total
+
+    try:
+        robots = _ot2._ot2_discover(
+            probe_timeout=probe_timeout, max_hosts=max_hosts, use_mdns=mdns,
+            extra_hosts=[persisted] if persisted else None,
+            on_progress=_on_progress)
+    except urllib.error.URLError as exc:
+        # The fail-closed egress hook — a web-demo session never scans a LAN.
+        return ({"error": f"OT-2 discovery is unavailable here: "
+                          f"{getattr(exc, 'reason', exc)}"}, 403)
+    except _ot2.OT2Error as exc:
+        return ({"error": str(exc)}, 502)
+    return {"ok": True, "robots": robots, "n": len(robots),
+            "probed": probed["total"], "mdns": mdns}
+
+
+@_agent_endpoint("ot2-deck-map")
+def _h_ot2_deck_map(app, payload):
+    """Render a transfer plan's DECK as a text grid — slots 1-11 plus the
+    fixed trash in 12 — showing which labware sits in each slot. Offline and
+    pure: no robot, no motion, nothing persisted.
+
+    Body: a transfer plan, under ``plan`` or at the top level (exactly the
+    shape ``ot2-compile`` takes).
+
+    This is NOT ``ot2-plate-map``. That one maps a plasmid collection onto a
+    single labware's WELLS ("which plasmid is in which well"); this one
+    answers "what is on the deck, and where".
+    """
+    try:
+        deck = _ot2._ot2_render_deck(_agent_ot2_plan(payload))
+    except _ot2.OT2Error as exc:
+        return ({"error": str(exc)}, 400)
+    return {"ok": True, "deck": deck}
 
 
 @_agent_endpoint("ot2-status")
@@ -16983,10 +17788,17 @@ def _h_ot2_normalize(app, payload):
             out["warnings"].append(
                 "samples need diluent to reach target but no 'diluent_ref' was given — "
                 "the steps deliver undiluted sample only; set 'diluent_ref' (e.g. 'buf:A1')")
+        nt = str(payload.get("new_tip", "always")).lower()
+        if nt not in _ot2._OT2_NEW_TIP:
+            # Same rule as `ot2-cherrypick`: `_ot2_normalize_step` would
+            # silently swap an unknown spelling for the plan default, so the
+            # emitted steps would name a tip policy the robot will not run.
+            return ({"error": f"unknown 'new_tip' {nt!r} — expected one of "
+                              f"{', '.join(_ot2._OT2_NEW_TIP)}"}, 400)
         out["steps"] = _ot2._ot2_normalize_steps(
             normalized, src_id=str(src), dst_id=str(dst),
             dst_wells=[str(w) for w in (dst_wells or [])],
-            diluent_ref=diluent_ref, new_tip=str(payload.get("new_tip", "always")))
+            diluent_ref=diluent_ref, new_tip=nt)
         # No destination may land on a well that already holds something: on
         # one plate, EVERY item's well (a sample the normalise skipped is still
         # in its well — only the wells a step reads were checked, so a skipped
@@ -17057,6 +17869,235 @@ def _h_ot2_plate_map(app, payload):
             "labware": _ot2._ot2_resolve_labware(labware), "map": mapping,
             "wells": wells, "n": len(mapping),
             "overflow": max(0, len(plasmids) - len(wells))}
+
+
+@_agent_endpoint("ot2-cherrypick")
+def _h_ot2_cherrypick(app, payload):
+    """Build the equal-volume cherry-pick / replate steps — pull named
+    plasmids off a plated collection into a fresh plate. Pure compute; no
+    robot needed. Feed ``steps`` to ``ot2-compile`` → ``ot2-run``.
+
+    Body::
+
+        {"src": "src", "dst": "dst", "volume": 5,
+         # the source wells, EITHER by identity on a plated collection…
+         "collection": "MyPlasmids", "labware"?: "plate_96",
+         "pick"?: ["pGFP-1", "pRFP-3"],   # names or ids; omit = the lot
+         # …OR as bare coordinates:
+         "wells": ["A1", "B2"],
+         "dst_labware"?: "plate_96", "dst_wells"?: ["A1", ...],
+         "new_tip"?: "always", "allow_partial"?: false}
+
+    ``ot2-plate-map`` answers "which well is pGFP-1 in"; this answers "move
+    these six into a new plate", using the SAME row-major mapping, so the
+    coordinates cannot disagree between the two doors. That mapping is the
+    reason this is not just a transfer list the caller could write itself.
+
+    Returns ``{steps, picks: [{well, to, name, id}], n, unplaced}``.
+    ``unplaced`` is never silent: more picks than destination wells is a 422
+    naming both counts, and ``allow_partial`` turns it into a reported list
+    rather than a refusal. A ``pick`` that names nothing on the plate is a
+    404 naming it — a typo'd plasmid must not quietly become a shorter run.
+    """
+    src_raw, dst_raw = payload.get("src"), payload.get("dst")
+    if not isinstance(src_raw, str) or not src_raw.strip():
+        return ({"error": "missing 'src' (the source labware id on the deck)"},
+                400)
+    if not isinstance(dst_raw, str) or not dst_raw.strip():
+        return ({"error": "missing 'dst' (the destination labware id)"}, 400)
+    src, dst = src_raw.strip(), dst_raw.strip()
+    new_tip = str(payload.get("new_tip", "always")).lower()
+    if new_tip not in _ot2._OT2_NEW_TIP:
+        # Refused rather than passed through: `_ot2_normalize_step` silently
+        # replaces an unknown spelling with the plan default, so the `steps`
+        # handed back would claim a tip policy the robot will not run. The
+        # substitution is in the SAFE direction ("always"), but a plan that
+        # does not say what it does is the thing this API refuses to emit.
+        return ({"error": f"unknown 'new_tip' {new_tip!r} — expected one of "
+                          f"{', '.join(_ot2._OT2_NEW_TIP)}"}, 400)
+    volume = _ot2_opt_float(payload, "volume", None)
+    if isinstance(volume, str):
+        return ({"error": volume}, 400)
+    if volume is None or volume <= 0:
+        return ({"error": "missing or non-positive 'volume' (µL per pick)"},
+                400)
+    # Two spellings of "which wells" — taking one silently would cherry-pick
+    # from a plate the caller did not name.
+    wells_in = payload.get("wells")
+    coll_in = payload.get("collection")
+    has_wells = isinstance(wells_in, list) and bool(wells_in)
+    has_coll = isinstance(coll_in, str) and bool(coll_in.strip())
+    if has_wells and has_coll:
+        return ({"error": "pass EITHER 'wells' or 'collection' — they both "
+                          "choose the source wells, and preferring one "
+                          "silently would pick from somewhere you did not "
+                          "ask for"}, 422)
+    picks: "list[dict]" = []
+    collection_name = ""
+    overflow = 0
+    if has_coll:
+        coll = _normalize_collection_name(coll_in)
+        if coll is None:
+            return ({"error": "invalid 'collection'"}, 400)
+        col = next((c for c in _iter_collections_readonly()
+                    if isinstance(c, dict) and c.get("name") == coll), None)
+        if col is None:
+            return ({"error": f"no collection named {coll!r}"}, 404)
+        collection_name = coll
+        labware = str(payload.get("labware", "") or "")
+        if not labware:
+            return ({"error": "missing 'labware' — the source plate's "
+                              "geometry is what maps a plasmid to a well"},
+                    400)
+        src_wells = _ot2._ot2_entry_wells({"labware": labware})
+        if not src_wells:
+            return ({"error": f"unknown labware {labware!r} — no known "
+                              f"geometry"}, 400)
+        plated = [p for p in (col.get("plasmids") or []) if isinstance(p, dict)]
+        rows = [{"well": w, "name": str(p.get("name") or ""),
+                 "id": str(p.get("id") or "")}
+                for w, p in zip(src_wells, plated)]
+        # `zip` truncates at the plate's capacity, so a collection bigger
+        # than its plate simply has no well for the remainder.
+        overflow = max(0, len(plated) - len(src_wells))
+        want_raw = payload.get("pick")
+        if want_raw is None:
+            picks = rows
+        else:
+            if not isinstance(want_raw, list):
+                return ({"error": "'pick' must be a list of plasmid names "
+                                  "or ids"}, 400)
+            want = [str(w).strip() for w in want_raw if str(w).strip()]
+            if not want:
+                return ({"error": "'pick' is empty — omit it to take the "
+                                  "whole plate"}, 400)
+            by_key: "dict[str, dict]" = {}
+            for r in rows:
+                for key in (r["name"], r["id"], r["well"]):
+                    if key:
+                        by_key.setdefault(key.upper(), r)
+            missing = [w for w in want if w.upper() not in by_key]
+            if missing:
+                return ({"error":
+                          f"not on this plate: {', '.join(missing[:8])}"
+                          f"{' …' if len(missing) > 8 else ''}. The "
+                          f"collection holds {len(plated)} plasmid(s) in "
+                          f"{len(src_wells)} well(s) — check the names "
+                          f"against `ot2-plate-map`.",
+                          "missing": missing,
+                          "collection": coll}, 404)
+            # Caller order, de-duplicated: asking for the same plasmid twice
+            # would otherwise pipette its well into two destinations.
+            seen: "set[str]" = set()
+            for w in want:
+                r = by_key[w.upper()]
+                if r["well"] not in seen:
+                    seen.add(r["well"])
+                    picks.append(r)
+    elif has_wells:
+        for w in wells_in:
+            name = str(w).strip().upper()
+            if not name:
+                continue
+            if _ot2._ot2_parse_well(name) is None:
+                return ({"error": f"bad well {w!r} — expected a name like "
+                                  f"'A1'"}, 400)
+            picks.append({"well": name, "name": "", "id": ""})
+        if not picks:
+            return ({"error": "'wells' held no usable well names"}, 400)
+    else:
+        return ({"error": "missing 'wells' or 'collection' — say which "
+                          "source wells to pick"}, 400)
+    dst_wells_in = payload.get("dst_wells")
+    explicit_wells = isinstance(dst_wells_in, list) and bool(dst_wells_in)
+    if explicit_wells:
+        dst_wells = [str(w).strip().upper() for w in dst_wells_in
+                     if str(w).strip()]
+        for w in dst_wells:
+            if _ot2._ot2_parse_well(w) is None:
+                return ({"error": f"bad destination well {w!r}"}, 400)
+        # The source side de-duplicates because asking for one plasmid twice
+        # is an unambiguous intent. A repeated DESTINATION is not: it pools
+        # two different plasmids into one well, and the destination plate IS
+        # the identity map this endpoint exists to produce. Dropping the
+        # second silently would lose a pick; running it silently would make
+        # the map wrong. So it is named and refused.
+        dupes = sorted({w for w in dst_wells if dst_wells.count(w) > 1})
+        if dupes:
+            return ({"error":
+                      f"duplicate destination well(s) "
+                      f"{', '.join(dupes[:8])}"
+                      f"{' …' if len(dupes) > 8 else ''} — each would receive "
+                      f"more than one pick, pooling different plasmids into "
+                      f"one well and making the destination map wrong. Give "
+                      f"one destination well per pick.",
+                      "duplicates": dupes}, 422)
+    else:
+        dst_wells = _ot2._ot2_entry_wells(
+            {"labware": str(payload.get("dst_labware", "") or "")})
+    if not dst_wells:
+        return ({"error": "no destination wells — give 'dst_wells' or a "
+                          "'dst_labware' with known geometry"}, 400)
+    # Same rule, same words as `ot2-normalize`: one plate for both ends with
+    # the destinations left to default fills from A1, over samples this run
+    # still has to read.
+    if src == dst and not explicit_wells:
+        return ({"error": f"'src' and 'dst' are the same labware ({src!r}) "
+                          f"and no 'dst_wells' were given — the destinations "
+                          f"would fill from A1, over the samples the "
+                          f"cherry-pick still has to read. Name the "
+                          f"destination wells, or use a second plate."}, 400)
+    if len(picks) > len(dst_wells) and not _payload_bool(
+            payload, "allow_partial", False):
+        return ({"error":
+                  f"{len(picks)} pick(s) but only {len(dst_wells)} "
+                  f"destination well(s) — {len(picks) - len(dst_wells)} would "
+                  f"not be placed. The step builder drops them silently, so "
+                  f"this is refused rather than half-run: give more "
+                  f"destination wells, pick fewer, or pass "
+                  f"{{\"allow_partial\": true}} to take the first "
+                  f"{len(dst_wells)} and see the rest in `unplaced`.",
+                  "n_picks": len(picks),
+                  "n_dst_wells": len(dst_wells)}, 422)
+    steps = _ot2._ot2_cherrypick_steps(
+        picks, src_id=src, dst_id=dst, dst_wells=dst_wells, volume=volume,
+        new_tip=new_tip)
+    # On one plate no destination may be a well this run also reads.
+    if src == dst:
+        clash = _ot2_same_plate_clash(
+            steps, dst, [f"{src}:{p['well']}" for p in picks])
+        if clash:
+            return ({"error": f"{', '.join(clash[:6])}"
+                              f"{' …' if len(clash) > 6 else ''} on {dst!r} "
+                              f"would be both read and written — a "
+                              f"destination must never be a picked well. "
+                              f"Choose other destination wells, or use a "
+                              f"second plate."}, 400)
+    placed = picks[:len(steps)]
+    return {"ok": True,
+            "steps": steps,
+            "n": len(steps),
+            "src": src, "dst": dst,
+            "collection": collection_name,
+            "volume": volume,
+            "picks": [{"well": p["well"], "to": s.get("to", ""),
+                       "name": p["name"], "id": p["id"]}
+                      for p, s in zip(placed, steps)],
+            # The builder takes destinations in order and stops when it runs
+            # out; the overflow is reported rather than dropped.
+            "unplaced": [{"well": p["well"], "name": p["name"], "id": p["id"]}
+                         for p in picks[len(steps):]],
+            # Plasmids past the SOURCE plate's capacity, the same figure and
+            # the same name `ot2-plate-map` reports. Without it, picking "the
+            # lot" off a 120-entry collection on a 96-well plate returned 96
+            # picks and said nothing — while plate-map, which this endpoint's
+            # docstring promises cannot disagree with it, reported 24.
+            "overflow": overflow,
+            "new_tip": new_tip,
+            "ignored": _agent_ignored_keys(payload, (
+                "src", "dst", "volume", "wells", "collection", "labware",
+                "pick", "dst_wells", "dst_labware", "new_tip",
+                "allow_partial"))}
 
 
 @_agent_endpoint("ot2-calibration")
